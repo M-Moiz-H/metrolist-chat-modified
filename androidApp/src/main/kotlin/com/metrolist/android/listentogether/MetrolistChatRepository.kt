@@ -1,0 +1,277 @@
+package com.metrolist.android.listentogether
+
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+data class MetrolistChatMessage(
+    val id: String,
+    val roomId: String,
+    val senderId: String,
+    val type: String,
+    val body: String?,
+    val createdAt: String,
+    val editedAt: String?,
+    val senderName: String = "Guest",
+    val storagePath: String? = null,
+    val mediaType: String? = null,
+)
+
+class MetrolistChatRepository {
+    private val client = OkHttpClient.Builder()
+        .callTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    fun registerRoom(
+        session: MetrolistChatAuth.GuestSession,
+        roomCode: String,
+        listenTogetherUserId: String,
+        isHost: Boolean,
+    ): String {
+        val function = if (isHost) "lt_create_room" else "lt_join_room_by_code"
+        val payload = JSONObject()
+            .put("p_room_code", roomCode)
+            .put("p_listen_together_user_id", listenTogetherUserId)
+        val raw = request(
+            session,
+            "/rest/v1/rpc/$function",
+            "POST",
+            payload.toString(),
+        )
+        return raw.trim().removeSurrounding("\"")
+            .takeIf { it.isNotBlank() }
+            ?: error("Supabase did not return a chat room ID.")
+    }
+
+    fun leaveRoom(session: MetrolistChatAuth.GuestSession, roomId: String) {
+        request(
+            session,
+            "/rest/v1/rpc/lt_leave_room",
+            "POST",
+            JSONObject().put("p_room_id", roomId).toString(),
+        )
+    }
+
+    /** Processes queued media/room deletion after the database has queued cleanup. */
+    fun runCleanup(session: MetrolistChatAuth.GuestSession) {
+        request(session, "/functions/v1/lt-room-cleanup", "POST", "{}")
+    }
+
+    fun fetchMessages(
+        session: MetrolistChatAuth.GuestSession,
+        roomId: String,
+    ): List<MetrolistChatMessage> {
+        val encodedRoom = URLEncoder.encode(roomId, Charsets.UTF_8.name())
+        val raw = request(
+            session,
+            "/rest/v1/lt_messages?select=id,room_id,sender_id,message_type,body,storage_path,media_metadata,created_at,edited_at&room_id=eq.$encodedRoom&order=created_at.desc&limit=100",
+            "GET",
+        )
+        val rows = JSONArray(raw)
+        val senderIds = (0 until rows.length()).map { rows.getJSONObject(it).getString("sender_id") }.distinct()
+        val names = fetchProfileNames(session, senderIds)
+        return buildList(rows.length()) {
+            for (index in 0 until rows.length()) {
+                val row = rows.getJSONObject(index)
+                val senderId = row.getString("sender_id")
+                add(MetrolistChatMessage(
+                    id = row.getString("id"), roomId = row.getString("room_id"), senderId = senderId,
+                    type = row.optString("message_type", "text"),
+                    body = row.optString("body").takeIf(String::isNotBlank),
+                    createdAt = row.optString("created_at"),
+                    editedAt = row.optString("edited_at").takeIf(String::isNotBlank),
+                    senderName = names[senderId] ?: "Guest",
+                    storagePath = row.optString("storage_path").takeIf(String::isNotBlank),
+                    mediaType = row.optJSONObject("media_metadata")?.optString("mime_type")?.takeIf(String::isNotBlank),
+                ))
+            }
+        }.reversed()
+    }
+
+
+    fun fetchProfileNames(session: MetrolistChatAuth.GuestSession, ids: List<String>): Map<String, String> {
+        if (ids.isEmpty()) return emptyMap()
+        val inFilter = ids.joinToString(",", "(", ")") { it }
+        val raw = request(session,
+            "/rest/v1/lt_profiles?select=user_id,username,display_name&user_id=in.${URLEncoder.encode(inFilter, Charsets.UTF_8.name())}",
+            "GET")
+        val rows = JSONArray(raw)
+        return buildMap {
+            for (i in 0 until rows.length()) {
+                val row = rows.getJSONObject(i)
+                val id = row.getString("user_id")
+                put(id, row.optString("display_name").ifBlank { row.optString("username").ifBlank { "Guest" } })
+            }
+        }
+    }
+
+    /** Creates a short-lived URL for a private room attachment; URLs are never stored in chat rows. */
+    fun createSignedMediaUrl(session: MetrolistChatAuth.GuestSession, storagePath: String): String {
+        val encodedPath = storagePath.split("/").joinToString("/") {
+            URLEncoder.encode(it, Charsets.UTF_8.name())
+        }
+        val response = request(
+            session,
+            "/storage/v1/object/sign/lt-room-media/$encodedPath",
+            "POST",
+            JSONObject().put("expiresIn", 3600).toString(),
+        )
+        val signed = JSONObject(response).getString("signedURL")
+        return if (signed.startsWith("http")) signed else "$SUPABASE_URL${if (signed.startsWith("/")) signed else "/$signed"}"
+    }
+
+    /** Uploads a private room attachment, then inserts its message row for cleanup tracking. */
+    fun uploadMedia(
+        session: MetrolistChatAuth.GuestSession,
+        roomId: String,
+        bytes: ByteArray,
+        mimeType: String,
+        messageType: String,
+        extension: String,
+    ) {
+        require(messageType in setOf("image", "video", "voice", "gif", "sticker"))
+        require(bytes.isNotEmpty() && bytes.size <= 50 * 1024 * 1024) { "Attachment must be between 1 byte and 50 MB." }
+        val path = "$roomId/${session.userId}/${java.util.UUID.randomUUID()}.$extension"
+        val upload = Request.Builder()
+            .url("$SUPABASE_URL/storage/v1/object/lt-room-media/$path")
+            .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+            .header("Authorization", "Bearer ${session.accessToken}")
+            .header("Content-Type", mimeType)
+            .header("x-upsert", "false")
+            .post(bytes.toRequestBody(mimeType.toMediaType()))
+            .build()
+        client.newCall(upload).execute().use { response ->
+            if (!response.isSuccessful) throw IllegalStateException("Media upload failed (${response.code}).")
+        }
+        val row = JSONArray().put(JSONObject()
+            .put("room_id", roomId).put("sender_id", session.userId)
+            .put("message_type", messageType).put("storage_path", path)
+            .put("media_metadata", JSONObject().put("mime_type", mimeType).put("size_bytes", bytes.size)))
+        try {
+            request(session, "/rest/v1/lt_messages", "POST", row.toString(), prefer = "return=minimal")
+        } catch (error: Throwable) {
+            // Best-effort rollback; queued room cleanup remains the final safety net.
+            val delete = Request.Builder().url("$SUPABASE_URL/storage/v1/object/lt-room-media/$path")
+                .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+                .header("Authorization", "Bearer ${session.accessToken}").delete().build()
+            runCatching { client.newCall(delete).execute().close() }
+            throw error
+        }
+    }
+
+    fun sendExternalGif(
+        session: MetrolistChatAuth.GuestSession,
+        roomId: String,
+        giphyId: String,
+        sticker: Boolean = false,
+    ) {
+        require(giphyId.matches(Regex("[A-Za-z0-9]{3,80}"))) { "Invalid GIPHY content ID." }
+        val payload = JSONArray().put(
+            JSONObject()
+                .put("room_id", roomId)
+                .put("sender_id", session.userId)
+                .put("message_type", if (sticker) "sticker" else "gif")
+                // Store only the provider ID. GIPHY media URLs/assets are resolved client-side and never persisted.
+                .put("body", "giphy:$giphyId"),
+        )
+        request(session, "/rest/v1/lt_messages", "POST", payload.toString(), prefer = "return=minimal")
+    }
+
+    fun sendText(
+        session: MetrolistChatAuth.GuestSession,
+        roomId: String,
+        body: String,
+    ) {
+        require(body.isNotBlank() && body.length <= 5000) { "Messages must contain 1–5000 characters." }
+        val payload = JSONArray().put(
+            JSONObject()
+                .put("room_id", roomId)
+                .put("sender_id", session.userId)
+                .put("message_type", "text")
+                .put("body", body),
+        )
+        request(
+            session,
+            "/rest/v1/lt_messages",
+            "POST",
+            payload.toString(),
+            prefer = "return=minimal",
+        )
+    }
+
+    fun editText(
+        session: MetrolistChatAuth.GuestSession,
+        messageId: String,
+        body: String,
+    ) {
+        require(body.isNotBlank() && body.length <= 5000) { "Messages must contain 1–5000 characters." }
+        val id = URLEncoder.encode(messageId, Charsets.UTF_8.name())
+        request(
+            session,
+            "/rest/v1/lt_messages?id=eq.$id",
+            "PATCH",
+            JSONObject().put("body", body).toString(),
+            prefer = "return=minimal",
+        )
+    }
+
+    fun deleteMessage(
+        session: MetrolistChatAuth.GuestSession,
+        messageId: String,
+    ) {
+        val id = URLEncoder.encode(messageId, Charsets.UTF_8.name())
+        request(
+            session,
+            "/rest/v1/lt_messages?id=eq.$id",
+            "DELETE",
+            prefer = "return=minimal",
+        )
+    }
+
+    private fun request(
+        session: MetrolistChatAuth.GuestSession,
+        path: String,
+        method: String,
+        body: String? = null,
+        prefer: String? = null,
+    ): String {
+        val builder = Request.Builder()
+            .url("$SUPABASE_URL$path")
+            .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+            .header("Authorization", "Bearer ${session.accessToken}")
+            .header("Content-Type", "application/json")
+        if (prefer != null) builder.header("Prefer", prefer)
+        val requestBody = body?.toRequestBody(JSON_MEDIA_TYPE)
+        when (method) {
+            "POST" -> builder.post(requestBody ?: ByteArray(0).toRequestBody(JSON_MEDIA_TYPE))
+            "PATCH" -> builder.patch(requestBody ?: ByteArray(0).toRequestBody(JSON_MEDIA_TYPE))
+            "DELETE" -> builder.delete(requestBody)
+            else -> builder.get()
+        }
+        client.newCall(builder.build()).execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val detail = runCatching {
+                    JSONObject(text).optString("message").ifBlank {
+                        JSONObject(text).optString("details")
+                    }
+                }.getOrNull().orEmpty()
+                throw IllegalStateException(
+                    detail.ifBlank { "Chat request failed (${response.code})." },
+                )
+            }
+            return text
+        }
+    }
+
+    private companion object {
+        const val SUPABASE_URL = "https://lvcmtmuzavizbfimuthy.supabase.co"
+        const val SUPABASE_PUBLISHABLE_KEY = "sb_publishable_tcnmHxMBxhVTPtB8sPwU6g_8O4hL0rH"
+        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+}

@@ -1,0 +1,72 @@
+package com.metrolist.android.listentogether
+
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+data class MetrolistGiphyItem(
+    val id: String,
+    val previewUrl: String,
+    val title: String,
+)
+
+/** Direct-to-GIPHY client. Media URLs are intentionally not proxied or cached. */
+class MetrolistGiphyRepository {
+    private val client = OkHttpClient.Builder().callTimeout(15, TimeUnit.SECONDS).build()
+
+    fun search(apiKey: String, query: String, stickers: Boolean): List<MetrolistGiphyItem> {
+        require(apiKey.isNotBlank()) { "Add your GIPHY API key first." }
+        require(query.isNotBlank() && query.length <= 50) { "Search must be 1–50 characters." }
+        val endpoint = if (stickers) "https://api.giphy.com/v1/stickers/search" else "https://api.giphy.com/v1/gifs/search"
+        val url = endpoint.toHttpUrl().newBuilder()
+            .addQueryParameter("api_key", apiKey.trim())
+            .addQueryParameter("q", query)
+            .addQueryParameter("limit", "24")
+            .addQueryParameter("rating", "g")
+            .build()
+        val request = Request.Builder().url(url).get().build()
+        client.newCall(request).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) error("GIPHY search failed (${response.code}). Check the API key or try again later.")
+            val root = JSONObject(raw)
+            val data = root.optJSONArray("data") ?: return emptyList()
+            return buildList {
+                for (index in 0 until data.length()) {
+                    val item = data.optJSONObject(index) ?: continue
+                    val images = item.optJSONObject("images") ?: continue
+                    val preview = images.optJSONObject("fixed_width")?.optString("url").orEmpty()
+                    if (preview.startsWith("https://")) {
+                        add(MetrolistGiphyItem(
+                            id = item.optString("id"),
+                            previewUrl = preview,
+                            title = item.optString("title").ifBlank { if (stickers) "GIPHY sticker" else "GIPHY GIF" },
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    fun getMediaUrl(apiKey: String, giphyId: String, stickers: Boolean = false): String {
+        require(apiKey.isNotBlank()) { "Add your GIPHY API key first." }
+        require(giphyId.matches(Regex("[A-Za-z0-9]{3,80}"))) { "Invalid GIPHY content ID." }
+        val mediaKind = if (stickers) "stickers" else "gifs"
+        val url = "https://api.giphy.com/v1/$mediaKind/$giphyId".toHttpUrl().newBuilder()
+            .addQueryParameter("api_key", apiKey.trim())
+            .addQueryParameter("rating", "g")
+            .build()
+        val request = Request.Builder().url(url).get().build()
+        client.newCall(request).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) error("GIPHY couldn't load this item (${response.code}).")
+            val data = JSONObject(raw).optJSONObject("data") ?: error("GIPHY item is unavailable.")
+            val mediaUrl = data.optJSONObject("images")?.optJSONObject("original")?.optString("url").orEmpty()
+            require(mediaUrl.startsWith("https://") && java.net.URI(mediaUrl).host?.endsWith(".giphy.com") == true) {
+                "GIPHY returned an invalid media URL."
+            }
+            return mediaUrl
+        }
+    }
+
+}
