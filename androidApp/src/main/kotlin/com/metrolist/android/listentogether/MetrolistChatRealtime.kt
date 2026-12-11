@@ -40,15 +40,17 @@ class MetrolistChatRealtime {
         val online = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val reconnectPending = AtomicBoolean(false)
         val presenceTracked = AtomicBoolean(false)
-        val joinRef = "1"
+        val messageRefreshPending = AtomicBoolean(false)
+        val joinRef = AtomicReference("1")
         var retrySeconds = 1L
 
-        fun send(event: String, payload: JSONObject, topicName: String = topic, join: String? = joinRef) {
+        fun send(event: String, payload: JSONObject, topicName: String = topic, join: String? = joinRef.get()) {
             val ref = refs.getAndIncrement().toString()
+            val effectiveJoin = if (event == "phx_join") ref.also(joinRef::set) else join
             currentSocket.get()?.send(
                 JSONObject().put("topic", topicName).put("event", event)
                     .put("payload", payload).put("ref", ref)
-                    .apply { if (join != null) put("join_ref", join) }.toString(),
+                    .apply { if (effectiveJoin != null) put("join_ref", effectiveJoin) }.toString(),
             )
         }
 
@@ -87,7 +89,7 @@ class MetrolistChatRealtime {
                                     .put("postgres_changes", changes)
                                     .put("private", true))
                                 .put("access_token", connectedSession.accessToken)
-                            send("phx_join", payload, join = joinRef)
+                            send("phx_join", payload)
                         }
 
                         override fun onMessage(webSocket: WebSocket, text: String) {
@@ -98,13 +100,23 @@ class MetrolistChatRealtime {
                                         val payload = message.optJSONObject("payload")
                                         if (payload?.optString("status") == "error") {
                                             onError("Realtime join rejected: ${payload.optJSONObject("response") ?: payload}")
-                                        } else if (payload?.optString("status") == "ok" && presenceTracked.compareAndSet(false, true)) {
-                                            val track = JSONObject().put("type", "presence").put("event", "track")
-                                                .put("payload", JSONObject().put("user_id", currentSession.get().userId).put("username", username))
-                                            send("presence", track)
+                                        } else if (payload?.optString("status") == "ok" && message.optString("ref") == joinRef.get()) {
+                                            onMessage.invoke()
+                                            if (presenceTracked.compareAndSet(false, true)) {
+                                                val track = JSONObject().put("type", "presence").put("event", "track")
+                                                    .put("payload", JSONObject().put("user_id", currentSession.get().userId).put("username", username))
+                                                send("presence", track)
+                                            }
                                         }
                                     }
-                                    "postgres_changes" -> onMessage.invoke()
+                                    "postgres_changes" -> {
+                                        if (messageRefreshPending.compareAndSet(false, true)) {
+                                            scheduler.schedule({
+                                                messageRefreshPending.set(false)
+                                                if (!closed.get()) onMessage.invoke()
+                                            }, 300, TimeUnit.MILLISECONDS)
+                                        }
+                                    }
                                     "presence_state" -> {
                                         val state = message.optJSONObject("payload") ?: JSONObject()
                                         online.clear()

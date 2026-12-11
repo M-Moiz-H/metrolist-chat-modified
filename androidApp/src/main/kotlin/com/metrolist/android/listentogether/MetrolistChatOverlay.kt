@@ -61,7 +61,6 @@ import coil3.request.ImageRequest
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -163,11 +162,6 @@ fun MetrolistChatOverlay(
         refreshMessages()
         runCatching { withContext(Dispatchers.IO) { repository.runCleanup(chatAuth.refreshGuestSession(activeSession)) } }
         MetrolistChatCleanupWorker.enqueue(context)
-        // Low-frequency safety refresh covers temporary WebSocket interruptions.
-        while (true) {
-            delay(30_000)
-            refreshMessages()
-        }
     }
 
     DisposableEffect(activeRoomId, activeSession?.accessToken, open) {
