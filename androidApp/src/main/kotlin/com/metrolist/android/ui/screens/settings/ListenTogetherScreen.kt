@@ -16,9 +16,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import com.metrolist.android.LocalListenTogetherManager
 import com.metrolist.android.LocalMiniPlayerBottomInset
-import com.metrolist.android.listentogether.MetrolistChatCleanupWorker
+import com.metrolist.android.listentogether.AndroidListenTogetherManager
 import com.metrolist.android.listentogether.MetrolistChatAuth
-import com.metrolist.android.listentogether.MetrolistChatRepository
 import com.metrolist.android.listentogether.MetrolistChatOverlay
 import com.metrolist.android.utils.CrashLogUploader
 import com.metrolist.android.utils.buildListenTogetherDebugReport
@@ -53,11 +52,8 @@ fun ListenTogetherScreen(
     val context = LocalContext.current
     val manager = LocalListenTogetherManager.current
     val chatAuth = remember(context) { MetrolistChatAuth(context) }
-    val chatRepository = remember { MetrolistChatRepository() }
-    var chatSession by remember { mutableStateOf<MetrolistChatAuth.GuestSession?>(null) }
-    var chatRoomId by remember { mutableStateOf<String?>(null) }
-    var registeredRoomCode by remember { mutableStateOf<String?>(null) }
-    var registeredListenTogetherUserId by remember { mutableStateOf<String?>(null) }
+    val chatLifecycle = AndroidListenTogetherManager.chatLifecycle
+    val chatRoom = chatLifecycle?.room?.collectAsState()?.value
     val scope = rememberCoroutineScope()
     var uploading by remember { mutableStateOf(false) }
     val copiedMessage = stringResource(Res.string.copied)
@@ -80,8 +76,7 @@ fun ListenTogetherScreen(
             scope.launch {
                 val result = withContext(Dispatchers.IO) { chatAuth.ensureGuestSession(username) }
                 result.fold(
-                    onSuccess = { session ->
-                        chatSession = session
+                    onSuccess = { _ ->
                         Settings.shared.listenTogetherUsername = username
                         action()
                     },
@@ -125,83 +120,18 @@ fun ListenTogetherScreen(
 
     manager?.let { activeManager ->
         val inRoom = activeManager.isInRoom.collectAsState().value
-        val roomState = activeManager.roomState.collectAsState().value
-        val listenTogetherUserId = activeManager.userId.collectAsState().value
-        val role = activeManager.role.collectAsState().value
+        val roomCode = activeManager.roomState.collectAsState().value?.roomCode
+        val currentUserId = activeManager.userId.collectAsState().value
         val currentUsername = activeManager.username.collectAsState().value
 
-        LaunchedEffect(inRoom, currentUsername, chatSession) {
-            if (inRoom && chatSession == null && currentUsername.isNotBlank()) {
-                val restored = withContext(Dispatchers.IO) { chatAuth.ensureGuestSession(currentUsername) }
-                restored.onSuccess { chatSession = it }
-                    .onFailure { Timber.w(it, "Metrolist Chat session restore failed") }
-            }
-        }
-
-        LaunchedEffect(inRoom, roomState?.roomCode, listenTogetherUserId, role, chatSession) {
-            val currentSession = chatSession
-            val currentRoomCode = roomState?.roomCode
-            val currentUserId = listenTogetherUserId
-            if (inRoom && currentSession != null && !currentRoomCode.isNullOrBlank() && !currentUserId.isNullOrBlank()) {
-                if (registeredRoomCode != currentRoomCode || registeredListenTogetherUserId != currentUserId) {
-                    val previousRoomId = chatRoomId
-                    if (previousRoomId != null) {
-                        runCatching {
-                            withContext(Dispatchers.IO) {
-                                val fresh = chatAuth.refreshGuestSession(currentSession)
-                                chatRepository.leaveRoom(fresh, previousRoomId)
-                                chatRepository.runCleanup(chatAuth.refreshGuestSession(fresh))
-                            }
-                        }.onFailure { Timber.w(it, "Metrolist Chat previous room cleanup failed") }
-                        MetrolistChatCleanupWorker.enqueue(context)
-                        chatRoomId = null
-                    }
-                    runCatching {
-                        withContext(Dispatchers.IO) {
-                            chatRepository.registerRoom(
-                                session = chatAuth.refreshGuestSession(currentSession),
-                                roomCode = currentRoomCode,
-                                listenTogetherUserId = currentUserId,
-                                isHost = role.toString() == "HOST",
-                            )
-                        }
-                    }.onSuccess { roomId ->
-                        chatRoomId = roomId
-                        registeredRoomCode = currentRoomCode
-                        registeredListenTogetherUserId = currentUserId
-                    }.onFailure { error ->
-                        Timber.w(error, "Metrolist Chat room registration failed")
-                        chatRoomId = null
-                        registeredRoomCode = null
-                        registeredListenTogetherUserId = null
-                        Toast.makeText(
-                            context,
-                            "Room chat unavailable: ${error.message ?: "registration failed"}",
-                            Toast.LENGTH_LONG,
-                        ).show()
-                    }
-                }
-            } else if (!inRoom && chatRoomId != null && currentSession != null) {
-                val oldRoomId = chatRoomId
-                chatRoomId = null
-                registeredRoomCode = null
-                registeredListenTogetherUserId = null
-                runCatching {
-                    withContext(Dispatchers.IO) {
-                        val fresh = chatAuth.refreshGuestSession(currentSession)
-                        chatRepository.leaveRoom(fresh, oldRoomId!!)
-                        chatRepository.runCleanup(chatAuth.refreshGuestSession(fresh))
-                    }
-                }.onFailure { Timber.w(it, "Metrolist Chat room leave cleanup failed") }
-                MetrolistChatCleanupWorker.enqueue(context)
-            }
-        }
-
-        if (inRoom && chatRoomId != null) {
+        if (inRoom && chatLifecycle != null && chatRoom != null &&
+            chatRoom.code == roomCode &&
+            chatRoom.listenTogetherUserId == currentUserId
+        ) {
             MetrolistChatOverlay(
-                repository = chatRepository,
-                session = chatSession,
-                roomId = chatRoomId,
+                repository = chatLifecycle.repository,
+                session = chatRoom.session,
+                roomId = chatRoom.id,
                 username = currentUsername,
             )
         }

@@ -71,6 +71,18 @@ class MetrolistChatRepository {
             ?: error("Supabase did not return a chat room ID.")
     }
 
+    fun heartbeat(
+        session: MetrolistChatAuth.GuestSession,
+        roomId: String,
+    ): Boolean {
+        return request(
+            session,
+            "/rest/v1/rpc/lt_room_heartbeat",
+            "POST",
+            JSONObject().put("p_room_id", roomId).toString(),
+        ).trim() == "true"
+    }
+
     fun leaveRoom(session: MetrolistChatAuth.GuestSession, roomId: String) {
         request(
             session,
@@ -360,6 +372,9 @@ class MetrolistChatRepository {
         }
         client.newCall(builder.build()).execute().use { response ->
             val text = response.body?.string().orEmpty()
+            if (path == "/functions/v1/lt-room-cleanup" && response.code == 202) {
+                throw IllegalStateException("Cleanup is busy. Retry later.")
+            }
             if (!response.isSuccessful) {
                 val detail = runCatching {
                     JSONObject(text).optString("message").ifBlank {

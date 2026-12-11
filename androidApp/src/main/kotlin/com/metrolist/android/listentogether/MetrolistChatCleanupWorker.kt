@@ -10,6 +10,9 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** Retries queued private-media and ended-room cleanup when connectivity returns. */
 class MetrolistChatCleanupWorker(
@@ -17,11 +20,16 @@ class MetrolistChatCleanupWorker(
     parameters: WorkerParameters,
 ) : CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result {
-        val auth = MetrolistChatAuth(applicationContext)
-        val session = auth.restoreGuestSession().getOrElse { return Result.retry() }
         return try {
-            MetrolistChatRepository().runCleanup(session)
-            Result.success()
+            withContext(Dispatchers.IO) {
+                val auth = MetrolistChatAuth(applicationContext)
+                val session = auth.restoreGuestSession().getOrThrow()
+                val fresh = auth.refreshGuestSession(session)
+                MetrolistChatRepository().runCleanup(fresh)
+                Result.success()
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             Result.retry()
         }

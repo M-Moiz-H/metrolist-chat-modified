@@ -71,6 +71,9 @@ object AndroidListenTogetherManager {
     // A room needs foreground ownership even when the local player is paused or idle.
     val foregroundRequired: StateFlow<Boolean> = _foregroundRequired.asStateFlow()
 
+    internal var chatLifecycle: MetrolistChatRoomLifecycle? = null
+        private set
+
     private var managerObserverJob: Job? = null
     private var notifications: ListenTogetherNotifications? = null
 
@@ -131,6 +134,7 @@ object AndroidListenTogetherManager {
             sharedManager ?: synchronized(this) {
                 sharedManager ?: createManager(applicationContext).also {
                     sharedManager = it
+                    chatLifecycle = MetrolistChatRoomLifecycle(applicationContext, it, scope)
                     bindManager(it)
                     notifications = ListenTogetherNotifications(applicationContext, it, scope)
                 }
