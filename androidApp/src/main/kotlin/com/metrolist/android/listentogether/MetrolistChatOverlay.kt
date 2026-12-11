@@ -44,6 +44,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -56,7 +57,6 @@ import coil3.gif.GifDecoder
 import coil3.network.DeDupeConcurrentRequestStrategy
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import okhttp3.OkHttpClient
-import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.ui.unit.dp
@@ -448,8 +448,6 @@ fun MetrolistChatOverlay(
                                             if (externalGiphyUrl != null) {
                                                 AsyncImage(
                                                     model = ImageRequest.Builder(context).data(externalGiphyUrl)
-                                                        .memoryCachePolicy(CachePolicy.DISABLED)
-                                                        .diskCachePolicy(CachePolicy.DISABLED)
                                                         .build(),
                                                     imageLoader = giphyImageLoader,
                                                     contentDescription = "GIPHY ${message.type}",
@@ -487,7 +485,13 @@ fun MetrolistChatOverlay(
                                                 message.type == "voice" -> {
                                                     var playing by remember(message.id) { mutableStateOf(false) }
                                                     var player by remember(message.id) { mutableStateOf<MediaPlayer?>(null) }
-                                                    DisposableEffect(message.id) { onDispose { runCatching { player?.release() }; player = null } }
+                                                    val currentPlayer by rememberUpdatedState(player)
+                                                    DisposableEffect(message.id) {
+                                                        onDispose {
+                                                            runCatching { currentPlayer?.release() }
+                                                            player = null
+                                                        }
+                                                    }
                                                     TextButton(enabled = mediaUrl != null, onClick = {
                                                         val url = mediaUrl ?: return@TextButton
                                                         if (playing) {
@@ -711,8 +715,6 @@ fun MetrolistChatOverlay(
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     AsyncImage(
                                         model = ImageRequest.Builder(context).data(item.previewUrl)
-                                            .memoryCachePolicy(CachePolicy.DISABLED)
-                                            .diskCachePolicy(CachePolicy.DISABLED)
                                             .build(),
                                         imageLoader = giphyImageLoader,
                                         contentDescription = item.title,

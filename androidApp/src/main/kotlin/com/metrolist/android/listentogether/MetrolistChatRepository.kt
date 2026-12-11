@@ -82,11 +82,12 @@ class MetrolistChatRepository {
                 add(MetrolistChatMessage(
                     id = row.getString("id"), roomId = row.getString("room_id"), senderId = senderId,
                     type = row.optString("message_type", "text"),
-                    body = row.optString("body").takeIf(String::isNotBlank),
+                    body = row.optString("body")
+                        .takeUnless { it.isBlank() || it.equals("null", ignoreCase = true) },
                     createdAt = row.optString("created_at"),
                     editedAt = row.optString("edited_at").takeIf(String::isNotBlank),
                     senderName = names[senderId] ?: "Guest",
-                    storagePath = row.optString("storage_path").takeIf(String::isNotBlank),
+                    storagePath = row.optString("storage_path").takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) },
                     mediaType = row.optJSONObject("media_metadata")?.optString("mime_type")?.takeIf(String::isNotBlank),
                 ))
             }
@@ -136,9 +137,14 @@ class MetrolistChatRepository {
     ) {
         require(messageType in setOf("image", "video", "voice", "gif", "sticker"))
         require(bytes.isNotEmpty() && bytes.size <= 50 * 1024 * 1024) { "Attachment must be between 1 byte and 50 MB." }
+        require(roomId.matches(Regex("[0-9a-fA-F-]{36}"))) { "Invalid room ID for media upload." }
+        require(extension.matches(Regex("[A-Za-z0-9]{1,10}"))) { "Invalid media file extension." }
         val path = "$roomId/${session.userId}/${java.util.UUID.randomUUID()}.$extension"
+        val encodedPath = path.split("/").joinToString("/") {
+            java.net.URLEncoder.encode(it, Charsets.UTF_8.name()).replace("+", "%20")
+        }
         val upload = Request.Builder()
-            .url("$SUPABASE_URL/storage/v1/object/lt-room-media/$path")
+            .url("$SUPABASE_URL/storage/v1/object/lt-room-media/$encodedPath")
             .header("apikey", SUPABASE_PUBLISHABLE_KEY)
             .header("Authorization", "Bearer ${session.accessToken}")
             .header("Content-Type", mimeType)
@@ -146,7 +152,18 @@ class MetrolistChatRepository {
             .post(bytes.toRequestBody(mimeType.toMediaType()))
             .build()
         client.newCall(upload).execute().use { response ->
-            if (!response.isSuccessful) throw IllegalStateException("Media upload failed (${response.code}).")
+            if (!response.isSuccessful) {
+                val detail = response.body?.string().orEmpty()
+                throw IllegalStateException(
+                    "Media upload failed (${response.code}): " +
+                        runCatching {
+                            val json = JSONObject(detail)
+                            json.optString("message").ifBlank {
+                                json.optString("error").ifBlank { json.optString("statusCode") }
+                            }
+                        }.getOrNull().orEmpty().ifBlank { detail.take(300) },
+                )
+            }
         }
         val row = JSONArray().put(JSONObject()
             .put("room_id", roomId).put("sender_id", session.userId)

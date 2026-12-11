@@ -69,7 +69,7 @@ Deno.serve(async (req: Request) => {
 
     const headers = { apikey: publishableKey, Authorization: authorization };
     const activeRoomUrl = new URL(`${supabaseUrl}/rest/v1/lt_rooms`);
-    activeRoomUrl.search = new URLSearchParams({ select: "id", id: `eq.${roomId}`, status: "eq.active", limit: "1" }).toString();
+    activeRoomUrl.search = new URLSearchParams({ select: "id,host_id", id: `eq.${roomId}`, status: "eq.active", limit: "1" }).toString();
     const activeRoomResponse = await fetch(activeRoomUrl, { headers });
     if (!activeRoomResponse.ok) return json({ error: "Couldn't verify that the Listen Together room is active" }, 403);
     const activeRooms = await activeRoomResponse.json();
@@ -77,14 +77,22 @@ Deno.serve(async (req: Request) => {
 
     const membershipUrl = new URL(`${supabaseUrl}/rest/v1/lt_room_members`);
     membershipUrl.search = new URLSearchParams({
-      select: "id",
+      select: "room_id,user_id",
       room_id: `eq.${roomId}`,
       user_id: `eq.${user.id}`,
       is_active: "eq.true",
       limit: "1",
     }).toString();
     const membershipResponse = await fetch(membershipUrl, { headers });
-    if (!membershipResponse.ok) return json({ error: "Couldn't verify room membership" }, 403);
+    if (!membershipResponse.ok) {
+      const membershipError = await membershipResponse.text();
+      console.error(
+        "lt-livekit-token membership lookup failed",
+        membershipResponse.status,
+        membershipError,
+      );
+      return json({ error: "Couldn't verify room membership" }, 403);
+    }
     const memberships = await membershipResponse.json();
     if (!Array.isArray(memberships) || memberships.length === 0) {
       return json({ error: "You are not an active member of this Listen Together room" }, 403);
