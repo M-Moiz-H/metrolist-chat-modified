@@ -74,13 +74,20 @@ class MetrolistChatRealtime {
                         .build()
                     currentSocket.set(client.newWebSocket(request, object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: Response) {
+                            if (currentSocket.get() !== webSocket) {
+                                webSocket.cancel()
+                                return
+                            }
                             retrySeconds = 1L
                             presenceTracked.set(false)
                             online.clear()
-                            val changes = JSONArray().put(
-                                JSONObject().put("event", "INSERT").put("schema", "public")
-                                    .put("table", "lt_messages").put("filter", "room_id=eq.$roomId"),
-                            )
+                            val changes = JSONArray()
+                            listOf("INSERT", "UPDATE", "DELETE").forEach { event ->
+                                changes.put(
+                                    JSONObject().put("event", event).put("schema", "public")
+                                        .put("table", "lt_messages").put("filter", "room_id=eq.$roomId"),
+                                )
+                            }
                             val connectedSession = currentSession.get()
                             val payload = JSONObject()
                                 .put("config", JSONObject()
@@ -98,8 +105,33 @@ class MetrolistChatRealtime {
                                 when (message.optString("event")) {
                                     "phx_reply" -> {
                                         val payload = message.optJSONObject("payload")
-                                        if (payload?.optString("status") == "error") {
-                                            onError("Realtime join rejected: ${payload.optJSONObject("response") ?: payload}")
+                                        if (payload?.optString("status") == "error" &&
+                                            message.optString("ref") == joinRef.get()
+                                        ) {
+                                            val response = payload.opt("response")
+                                            val reason = if (response is JSONObject) {
+                                                response.optString("reason", response.toString())
+                                            } else {
+                                                response?.toString().orEmpty()
+                                            }
+                                            val retryable = listOf(
+                                                "InvalidJWTExpiration",
+                                                "ConnectionRateLimitReached",
+                                                "ClientJoinRateLimitReached",
+                                                "ChannelRateLimitReached",
+                                                "InitializingProjectConnection",
+                                                "IncreaseConnectionPool",
+                                                "DatabaseLackOfConnections",
+                                                "UnableToConnectToProject",
+                                                "RealtimeRestarting",
+                                            ).any { reason.contains(it, ignoreCase = true) }
+
+                                            val error = "Realtime join rejected: ${reason.ifBlank { payload.toString() }}"
+                                            if (retryable) {
+                                                scheduleReconnect(error)
+                                            } else {
+                                                onError(error)
+                                            }
                                         } else if (payload?.optString("status") == "ok" && message.optString("ref") == joinRef.get()) {
                                             onMessage.invoke()
                                             if (presenceTracked.compareAndSet(false, true)) {

@@ -4,6 +4,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.util.LinkedHashMap
 import java.util.concurrent.TimeUnit
 
 data class MetrolistGiphyItem(
@@ -12,9 +13,17 @@ data class MetrolistGiphyItem(
     val title: String,
 )
 
-/** Direct-to-GIPHY client. Media URLs are intentionally not proxied or cached. */
+/** Direct-to-GIPHY client with a bounded in-memory cache for resolved media URLs. */
 class MetrolistGiphyRepository {
     private val client = OkHttpClient.Builder().callTimeout(15, TimeUnit.SECONDS).build()
+
+    private val cacheLock = Any()
+    private val mediaUrlCache =
+        object : LinkedHashMap<String, Pair<String, Long>>(64, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, Pair<String, Long>>?,
+            ): Boolean = size > 300
+        }
 
     fun search(apiKey: String, query: String, stickers: Boolean): List<MetrolistGiphyItem> {
         require(apiKey.isNotBlank()) { "Add your GIPHY API key first." }
@@ -51,22 +60,40 @@ class MetrolistGiphyRepository {
     fun getMediaUrl(apiKey: String, giphyId: String, stickers: Boolean = false): String {
         require(apiKey.isNotBlank()) { "Add your GIPHY API key first." }
         require(giphyId.matches(Regex("[A-Za-z0-9]{3,80}"))) { "Invalid GIPHY content ID." }
+
         val mediaKind = if (stickers) "stickers" else "gifs"
+        val cacheKey = "$mediaKind:$giphyId"
+        val now = System.nanoTime()
+
+        synchronized(cacheLock) {
+            val cached = mediaUrlCache[cacheKey]
+            if (cached != null && cached.second > now) return cached.first
+            mediaUrlCache.remove(cacheKey)
+        }
+
         val url = "https://api.giphy.com/v1/$mediaKind/$giphyId".toHttpUrl().newBuilder()
             .addQueryParameter("api_key", apiKey.trim())
             .addQueryParameter("rating", "g")
             .build()
         val request = Request.Builder().url(url).get().build()
-        client.newCall(request).execute().use { response ->
+
+        val mediaUrl = client.newCall(request).execute().use { response ->
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) error("GIPHY couldn't load this item (${response.code}).")
             val data = JSONObject(raw).optJSONObject("data") ?: error("GIPHY item is unavailable.")
-            val mediaUrl = data.optJSONObject("images")?.optJSONObject("original")?.optString("url").orEmpty()
-            require(mediaUrl.startsWith("https://") && java.net.URI(mediaUrl).host?.endsWith(".giphy.com") == true) {
+            val resolved = data.optJSONObject("images")?.optJSONObject("original")?.optString("url").orEmpty()
+            require(resolved.startsWith("https://") && java.net.URI(resolved).host?.endsWith(".giphy.com") == true) {
                 "GIPHY returned an invalid media URL."
             }
-            return mediaUrl
+            resolved
         }
+
+        // GIPHY media URLs are reusable; expire cached entries after six hours.
+        val expiresAt = System.nanoTime() + 6L * 60L * 60L * 1_000_000_000L
+        synchronized(cacheLock) {
+            mediaUrlCache[cacheKey] = mediaUrl to expiresAt
+        }
+        return mediaUrl
     }
 
 }

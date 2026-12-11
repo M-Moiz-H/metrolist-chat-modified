@@ -11,6 +11,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -32,51 +34,68 @@ class MetrolistGroupVoiceCallManager(
     private val room: Room = LiveKit.create(appContext)
     private val eventScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var eventJob: Job? = null
+    private val lifecycleMutex = Mutex()
     @Volatile private var joined = false
     @Volatile private var closed = false
 
     suspend fun join() {
-        if (closed || joined) return
-        onState("Preparing group voice call…")
-        try {
-            if (eventJob == null) {
-                eventJob = eventScope.launch {
-                    room.events.collect { event ->
-                        when (event) {
-                            is RoomEvent.ParticipantConnected -> onState("Group voice connected · ${room.remoteParticipants.size + 1} participants")
-                            is RoomEvent.ParticipantDisconnected -> onState("Group voice connected · ${room.remoteParticipants.size + 1} participants")
-                            is RoomEvent.Reconnecting -> onState("Group voice reconnecting…")
-                            is RoomEvent.Reconnected -> onState("Group voice connected · microphone on")
-                            is RoomEvent.FailedToConnect -> onState("Couldn't join group voice: ${event.error.message ?: "connection failed"}")
-                            else -> Unit
+        lifecycleMutex.withLock {
+            if (closed || joined) return@withLock
+            onState("Preparing group voice call…")
+            try {
+                if (eventJob == null) {
+                    eventJob = eventScope.launch {
+                        room.events.collect { event ->
+                            when (event) {
+                                is RoomEvent.ParticipantConnected -> onState("Group voice connected · ${room.remoteParticipants.size + 1} participants")
+                                is RoomEvent.ParticipantDisconnected -> onState("Group voice connected · ${room.remoteParticipants.size + 1} participants")
+                                is RoomEvent.Reconnecting -> onState("Group voice reconnecting…")
+                                is RoomEvent.Reconnected -> onState("Group voice connected · microphone on")
+                                is RoomEvent.FailedToConnect -> onState("Couldn't join group voice: ${event.error.message ?: "connection failed"}")
+                                else -> Unit
+                            }
                         }
                     }
                 }
+                val credentials = withContext(Dispatchers.IO) { fetchCredentials() }
+                check(!closed) { "Voice call was closed." }
+                room.connect(credentials.first, credentials.second)
+                check(!closed) { "Voice call was closed." }
+                check(room.localParticipant.setMicrophoneEnabled(true)) {
+                    "Microphone couldn't be published."
+                }
+                joined = true
+                onState("Group voice connected · ${room.remoteParticipants.size + 1} participants")
+            } catch (error: Throwable) {
+                joined = false
+                runCatching { room.disconnect() }
+                if (!closed) {
+                    onState("Couldn't join group voice: ${error.message ?: "connection failed"}")
+                }
+                throw error
             }
-            val credentials = withContext(Dispatchers.IO) { fetchCredentials() }
-            room.connect(credentials.first, credentials.second)
-            check(room.localParticipant.setMicrophoneEnabled(true)) { "Microphone couldn't be published." }
-            joined = true
-            onState("Group voice connected · ${room.remoteParticipants.size + 1} participants")
-        } catch (error: Throwable) {
-            runCatching { room.disconnect() }
-            onState("Couldn't join group voice: ${error.message ?: "connection failed"}")
-            throw error
         }
     }
 
     suspend fun leave() {
-        if (!joined) return
-        joined = false
-        runCatching { room.localParticipant.setMicrophoneEnabled(false) }
-        runCatching { room.disconnect() }
-        onState("Group voice call ended")
+        lifecycleMutex.withLock {
+            if (!joined) return@withLock
+            joined = false
+            runCatching { room.localParticipant.setMicrophoneEnabled(false) }
+            runCatching { room.disconnect() }
+            onState("Group voice call ended")
+        }
     }
 
     suspend fun setMuted(muted: Boolean) {
-        if (!joined) return
-        room.localParticipant.setMicrophoneEnabled(!muted)
-        onState(if (muted) "Group voice connected · muted" else "Group voice connected · microphone on")
+        lifecycleMutex.withLock {
+            if (closed || !joined) return@withLock
+            room.localParticipant.setMicrophoneEnabled(!muted)
+            onState(
+                if (muted) "Group voice connected · muted"
+                else "Group voice connected · microphone on",
+            )
+        }
     }
 
     private fun fetchCredentials(): Pair<String, String> {
@@ -102,13 +121,18 @@ class MetrolistGroupVoiceCallManager(
     override fun close() {
         if (closed) return
         closed = true
-        if (joined) {
-            joined = false
-            runCatching { room.disconnect() }
+        eventJob?.cancel()
+        eventScope.launch {
+            lifecycleMutex.withLock {
+                if (joined) {
+                    joined = false
+                    runCatching { room.disconnect() }
+                }
+                runCatching { room.release() }
+                client.dispatcher.executorService.shutdown()
+            }
+            eventScope.cancel()
         }
-        eventScope.cancel()
-        runCatching { room.release() }
-        client.dispatcher.executorService.shutdown()
     }
 
     companion object {

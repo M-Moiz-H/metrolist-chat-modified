@@ -3,10 +3,12 @@ package com.metrolist.android.listentogether
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.LinkedHashMap
 import java.util.concurrent.TimeUnit
 
 data class MetrolistChatMessage(
@@ -26,6 +28,27 @@ class MetrolistChatRepository {
     private val client = OkHttpClient.Builder()
         .callTimeout(15, TimeUnit.SECONDS)
         .build()
+
+    private data class CacheEntry<T>(
+        val value: T,
+        val expiresAtNanos: Long,
+    )
+
+    private val cacheLock = Any()
+
+    private val profileNameCache =
+        object : LinkedHashMap<String, CacheEntry<String>>(128, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, CacheEntry<String>>?,
+            ): Boolean = size > 300
+        }
+
+    private val signedUrlCache =
+        object : LinkedHashMap<String, CacheEntry<String>>(64, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, CacheEntry<String>>?,
+            ): Boolean = size > 200
+        }
 
     fun registerRoom(
         session: MetrolistChatAuth.GuestSession,
@@ -95,24 +118,73 @@ class MetrolistChatRepository {
     }
 
 
-    fun fetchProfileNames(session: MetrolistChatAuth.GuestSession, ids: List<String>): Map<String, String> {
+    fun fetchProfileNames(
+        session: MetrolistChatAuth.GuestSession,
+        ids: List<String>,
+    ): Map<String, String> {
         if (ids.isEmpty()) return emptyMap()
-        val inFilter = ids.joinToString(",", "(", ")") { it }
-        val raw = request(session,
-            "/rest/v1/lt_profiles?select=user_id,username,display_name&user_id=in.${URLEncoder.encode(inFilter, Charsets.UTF_8.name())}",
-            "GET")
-        val rows = JSONArray(raw)
-        return buildMap {
-            for (i in 0 until rows.length()) {
-                val row = rows.getJSONObject(i)
-                val id = row.getString("user_id")
-                put(id, row.optString("display_name").ifBlank { row.optString("username").ifBlank { "Guest" } })
+
+        val result = linkedMapOf<String, String>()
+        val now = System.nanoTime()
+
+        val missingIds = synchronized(cacheLock) {
+            ids.distinct().filter { id ->
+                val cached = profileNameCache[id]
+                if (cached != null && cached.expiresAtNanos > now) {
+                    result[id] = cached.value
+                    false
+                } else {
+                    profileNameCache.remove(id)
+                    true
+                }
             }
         }
+
+        if (missingIds.isEmpty()) return result
+
+        val inFilter = missingIds.joinToString(",", "(", ")") { it }
+        val raw = request(
+            session,
+            "/rest/v1/lt_profiles?select=user_id,username,display_name&user_id=in.${URLEncoder.encode(inFilter, Charsets.UTF_8.name())}",
+            "GET",
+        )
+        val rows = JSONArray(raw)
+        val expiresAt = System.nanoTime() + 5L * 60L * 1_000_000_000L
+
+        for (i in 0 until rows.length()) {
+            val row = rows.getJSONObject(i)
+            val id = row.getString("user_id")
+            val name = row.optString("display_name")
+                .ifBlank { row.optString("username").ifBlank { "Guest" } }
+
+            result[id] = name
+            synchronized(cacheLock) {
+                profileNameCache[id] = CacheEntry(name, expiresAt)
+            }
+        }
+
+        return result
     }
 
     /** Creates a short-lived URL for a private room attachment; URLs are never stored in chat rows. */
-    fun createSignedMediaUrl(session: MetrolistChatAuth.GuestSession, storagePath: String): String {
+    fun createSignedMediaUrl(
+        session: MetrolistChatAuth.GuestSession,
+        storagePath: String,
+    ): String {
+        require(storagePath.isNotBlank() && !storagePath.equals("null", ignoreCase = true)) {
+            "Missing attachment storage path."
+        }
+
+        val cacheKey = "${session.userId}:$storagePath"
+        val now = System.nanoTime()
+        synchronized(cacheLock) {
+            val cached = signedUrlCache[cacheKey]
+            if (cached != null && cached.expiresAtNanos > now) {
+                return cached.value
+            }
+            signedUrlCache.remove(cacheKey)
+        }
+
         val encodedPath = storagePath.split("/").joinToString("/") {
             URLEncoder.encode(it, Charsets.UTF_8.name())
         }
@@ -123,22 +195,37 @@ class MetrolistChatRepository {
             JSONObject().put("expiresIn", 3600).toString(),
         )
         val signed = JSONObject(response).getString("signedURL")
-        return if (signed.startsWith("http")) signed else "$SUPABASE_URL${if (signed.startsWith("/")) signed else "/$signed"}"
+        val url = if (signed.startsWith("http")) {
+            signed
+        } else {
+            "$SUPABASE_URL${if (signed.startsWith("/")) signed else "/$signed"}"
+        }
+
+        // Keep a 10-minute safety margin before the server-issued URL expires.
+        val expiresAt = System.nanoTime() + 50L * 60L * 1_000_000_000L
+        synchronized(cacheLock) {
+            signedUrlCache[cacheKey] = CacheEntry(url, expiresAt)
+        }
+        return url
     }
 
     /** Uploads a private room attachment, then inserts its message row for cleanup tracking. */
     fun uploadMedia(
         session: MetrolistChatAuth.GuestSession,
         roomId: String,
-        bytes: ByteArray,
+        file: java.io.File,
         mimeType: String,
         messageType: String,
         extension: String,
     ) {
         require(messageType in setOf("image", "video", "voice", "gif", "sticker"))
-        require(bytes.isNotEmpty() && bytes.size <= 50 * 1024 * 1024) { "Attachment must be between 1 byte and 50 MB." }
+        require(file.isFile && file.length() in 1..(50L * 1024 * 1024)) {
+            "Attachment must be between 1 byte and 50 MB."
+        }
         require(roomId.matches(Regex("[0-9a-fA-F-]{36}"))) { "Invalid room ID for media upload." }
         require(extension.matches(Regex("[A-Za-z0-9]{1,10}"))) { "Invalid media file extension." }
+
+        val size = file.length()
         val path = "$roomId/${session.userId}/${java.util.UUID.randomUUID()}.$extension"
         val encodedPath = path.split("/").joinToString("/") {
             java.net.URLEncoder.encode(it, Charsets.UTF_8.name()).replace("+", "%20")
@@ -149,8 +236,9 @@ class MetrolistChatRepository {
             .header("Authorization", "Bearer ${session.accessToken}")
             .header("Content-Type", mimeType)
             .header("x-upsert", "false")
-            .post(bytes.toRequestBody(mimeType.toMediaType()))
+            .post(file.asRequestBody(mimeType.toMediaType()))
             .build()
+
         client.newCall(upload).execute().use { response ->
             if (!response.isSuccessful) {
                 val detail = response.body?.string().orEmpty()
@@ -165,15 +253,15 @@ class MetrolistChatRepository {
                 )
             }
         }
+
         val row = JSONArray().put(JSONObject()
             .put("room_id", roomId).put("sender_id", session.userId)
             .put("message_type", messageType).put("storage_path", path)
-            .put("media_metadata", JSONObject().put("mime_type", mimeType).put("size_bytes", bytes.size)))
+            .put("media_metadata", JSONObject().put("mime_type", mimeType).put("size_bytes", size)))
         try {
             request(session, "/rest/v1/lt_messages", "POST", row.toString(), prefer = "return=minimal")
         } catch (error: Throwable) {
-            // Best-effort rollback; queued room cleanup remains the final safety net.
-            val delete = Request.Builder().url("$SUPABASE_URL/storage/v1/object/lt-room-media/$path")
+            val delete = Request.Builder().url("$SUPABASE_URL/storage/v1/object/lt-room-media/$encodedPath")
                 .header("apikey", SUPABASE_PUBLISHABLE_KEY)
                 .header("Authorization", "Bearer ${session.accessToken}").delete().build()
             runCatching { client.newCall(delete).execute().close() }

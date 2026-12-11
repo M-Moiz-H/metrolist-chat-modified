@@ -1,0 +1,1 @@
+ALTER TABLE public.lt_messages REPLICA IDENTITY FULL;

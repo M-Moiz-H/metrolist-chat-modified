@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
@@ -22,9 +23,12 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.net.Uri
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Locale
 import android.content.Intent
 import android.webkit.MimeTypeMap
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -32,8 +36,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -48,6 +50,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.layout.ContentScale
@@ -64,7 +68,35 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-@OptIn(ExperimentalMaterial3Api::class)
+private fun formatChatTimestamp(value: String): String {
+    val fraction = Regex("""\.(\d{3})\d+(?=[+-]\d{2}:\d{2}|Z$)""").find(value)
+    val normalized = if (fraction != null) {
+        value.replaceRange(fraction.range, ".${fraction.groupValues[1]}")
+    } else {
+        value
+    }
+
+    val patterns = listOf(
+        "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+        "yyyy-MM-dd'T'HH:mm:ssXXX",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSX",
+        "yyyy-MM-dd'T'HH:mm:ssX",
+    )
+
+    for (pattern in patterns) {
+        val parsed = runCatching {
+            SimpleDateFormat(pattern, Locale.ROOT).apply {
+                isLenient = false
+            }.parse(normalized)
+        }.getOrNull()
+
+        if (parsed != null) {
+            return SimpleDateFormat("h:mm a", Locale.getDefault()).format(parsed)
+        }
+    }
+
+    return "Time unavailable"
+}
 @Composable
 fun MetrolistChatOverlay(
     repository: MetrolistChatRepository,
@@ -86,6 +118,7 @@ fun MetrolistChatOverlay(
     var recordingFile by remember { mutableStateOf<File?>(null) }
     var callState by remember(roomId) { mutableStateOf("Voice calls are ready") }
     var showStickers by remember(roomId) { mutableStateOf(false) }
+    var showAttachments by remember(roomId) { mutableStateOf(false) }
     var showGiphySearch by remember(roomId) { mutableStateOf(false) }
     var giphyQuery by remember(roomId) { mutableStateOf("reaction") }
     var giphyResults by remember(roomId) { mutableStateOf<List<MetrolistGiphyItem>>(emptyList()) }
@@ -95,6 +128,8 @@ fun MetrolistChatOverlay(
     var voiceCallManager by remember(roomId) { mutableStateOf<MetrolistGroupVoiceCallManager?>(null) }
     var callMuted by remember(roomId) { mutableStateOf(false) }
     val context = LocalContext.current
+    val messageListState = remember(roomId) { LazyListState() }
+    var hasInitiallyScrolled by remember(roomId) { mutableStateOf(false) }
     val giphyPreferences = remember(context) { context.getSharedPreferences("metrolist_giphy", android.content.Context.MODE_PRIVATE) }
     var giphyApiKey by remember(giphyPreferences) { mutableStateOf(giphyPreferences.getString("api_key", "z32SmB4o7D9kwmH8VSNnqtCa0AVoymgi").orEmpty()) }
     val giphyRepository = remember { MetrolistGiphyRepository() }
@@ -258,8 +293,14 @@ fun MetrolistChatOverlay(
             loading = true
             runCatching {
                 withContext(Dispatchers.IO) {
-                    val bytes = file.readBytes()
-                    repository.uploadMedia(chatAuth.refreshGuestSession(activeSession), activeRoomId, bytes, "audio/mp4", "voice", "m4a")
+                    repository.uploadMedia(
+                        chatAuth.refreshGuestSession(activeSession),
+                        activeRoomId,
+                        file,
+                        "audio/mp4",
+                        "voice",
+                        "m4a",
+                    )
                     repository.fetchMessages(chatAuth.refreshGuestSession(activeSession), activeRoomId)
                 }
             }.onSuccess { messages = it; error = null }
@@ -304,7 +345,8 @@ fun MetrolistChatOverlay(
             loading = true
             runCatching {
                 withContext(Dispatchers.IO) {
-                    val mime = context.contentResolver.getType(uri) ?: if (expectedType == "image") "image/jpeg" else "video/mp4"
+                    val mime = context.contentResolver.getType(uri)
+                        ?: if (expectedType in setOf("image", "sticker")) "image/jpeg" else "video/mp4"
                     val supportedMimeTypes = if (expectedType in setOf("image", "sticker")) {
                         setOf("image/jpeg", "image/png", "image/webp", "image/gif")
                     } else {
@@ -313,26 +355,51 @@ fun MetrolistChatOverlay(
                     require(mime in supportedMimeTypes) {
                         "This file format isn't supported. Use JPG, PNG, WEBP, GIF, MP4, WEBM, or MOV."
                     }
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
-                        val output = java.io.ByteArrayOutputStream()
-                        val buffer = ByteArray(64 * 1024)
-                        var total = 0
-                        while (true) {
-                            val count = stream.read(buffer)
-                            if (count < 0) break
-                            total += count
-                            if (total > 50 * 1024 * 1024) throw IllegalStateException("Attachment exceeds the 50 MB limit.")
-                            output.write(buffer, 0, count)
-                        }
-                        output.toByteArray()
-                    } ?: throw IllegalStateException("Couldn't read the selected file.")
+
                     val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
                         ?: if (expectedType in setOf("image", "sticker")) "jpg" else "mp4"
-                    repository.uploadMedia(current, currentRoom, bytes, mime, if (mime == "image/gif") "gif" else expectedType, ext)
-                    repository.fetchMessages(chatAuth.refreshGuestSession(current), currentRoom)
+                    val tempFile = java.io.File.createTempFile(
+                        "lt-upload-",
+                        ".$ext",
+                        context.cacheDir,
+                    )
+
+                    try {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            tempFile.outputStream().buffered().use { output ->
+                                val buffer = ByteArray(64 * 1024)
+                                var total = 0L
+                                while (true) {
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    total += count
+                                    require(total <= 50L * 1024 * 1024) {
+                                        "Attachment exceeds the 50 MB limit."
+                                    }
+                                    output.write(buffer, 0, count)
+                                }
+                            }
+                        } ?: throw IllegalStateException("Couldn't read the selected file.")
+
+                        repository.uploadMedia(
+                            current,
+                            currentRoom,
+                            tempFile,
+                            mime,
+                            if (mime == "image/gif") "gif" else expectedType,
+                            ext,
+                        )
+                        repository.fetchMessages(chatAuth.refreshGuestSession(current), currentRoom)
+                    } finally {
+                        tempFile.delete()
+                    }
                 }
-            }.onSuccess { messages = it; error = null }
-                .onFailure { error = it.message ?: "Attachment upload failed." }
+            }.onSuccess {
+                messages = it
+                error = null
+            }.onFailure {
+                error = it.message ?: "Attachment upload failed."
+            }
             loading = false
         }
     }
@@ -349,25 +416,59 @@ fun MetrolistChatOverlay(
     Box(modifier = Modifier.fillMaxSize()) {
         if (!open && groupVoiceActive) {
             Surface(
-                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 16.dp, vertical = 84.dp),
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                shadowElevation = 6.dp,
+                modifier = Modifier.align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 84.dp),
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                shadowElevation = 8.dp,
+                tonalElevation = 4.dp,
             ) {
-                Row(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(callState, modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
-                    TextButton(onClick = { open = true }) { Text("Open") }
-                    TextButton(onClick = {
-                        callMuted = !callMuted
-                        scope.launch { runCatching { voiceCallManager?.setMuted(callMuted) } }
-                    }) { Text(if (callMuted) "Unmute" else "Mute") }
-                    TextButton(onClick = {
-                        scope.launch {
-                            runCatching { voiceCallManager?.leave() }
-                            callMuted = false
-                            MetrolistVoiceCallService.stop(context)
-                        }
-                    }) { Text("Leave") }
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("●", color = MaterialTheme.colorScheme.primary)
+                        Text(
+                            "Group voice",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(modifier = Modifier.weight(1f))
+                        Text(
+                            if (callMuted) "Muted" else "Microphone on",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text(
+                        callState,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = { open = true }) { Text("Open chat") }
+                        Spacer(modifier = Modifier.weight(1f))
+                        TextButton(onClick = {
+                            callMuted = !callMuted
+                            scope.launch { runCatching { voiceCallManager?.setMuted(callMuted) } }
+                        }) { Text(if (callMuted) "Unmute" else "Mute") }
+                        TextButton(onClick = {
+                            scope.launch {
+                                runCatching { voiceCallManager?.leave() }
+                                callMuted = false
+                                MetrolistVoiceCallService.stop(context)
+                            }
+                        }) { Text("Leave") }
+                    }
                 }
             }
         }
@@ -381,13 +482,37 @@ fun MetrolistChatOverlay(
         }
     }
 
+    LaunchedEffect(open, messages.lastOrNull()?.id) {
+        if (!open || messages.isEmpty()) return@LaunchedEffect
+
+        if (!hasInitiallyScrolled) {
+            messageListState.scrollToItem(messages.lastIndex)
+            hasInitiallyScrolled = true
+            return@LaunchedEffect
+        }
+
+        val layoutInfo = messageListState.layoutInfo
+        val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+        val wasNearBottom = layoutInfo.totalItemsCount == 0 ||
+            lastVisibleIndex >= messages.size - 2
+
+        if (wasNearBottom) {
+            messageListState.animateScrollToItem(messages.lastIndex)
+        }
+    }
+
     if (open) {
-        ModalBottomSheet(
+        Dialog(
             onDismissRequest = { open = false },
-            dragHandle = null,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            Column(
-                modifier = Modifier.fillMaxWidth().imePadding().padding(horizontal = 16.dp),
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                shape = RoundedCornerShape(0.dp),
+                color = MaterialTheme.colorScheme.background,
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxSize().imePadding().padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
@@ -408,7 +533,8 @@ fun MetrolistChatOverlay(
                 } else {
                     error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                     LazyColumn(
-                        modifier = Modifier.fillMaxWidth().weight(1f, fill = false).height(300.dp),
+                        state = messageListState,
+                        modifier = Modifier.fillMaxWidth().weight(1f),
                         reverseLayout = false,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -530,6 +656,11 @@ fun MetrolistChatOverlay(
                                         if (message.editedAt != null) {
                                             Text("edited", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
+                                        Text(
+                                            formatChatTimestamp(message.createdAt),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                         if (own) {
                                             Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
                                                 if (message.type == "text") {
@@ -551,6 +682,10 @@ fun MetrolistChatOverlay(
                                                                 runCatching { repository.runCleanup(fresh) }
                                                                 MetrolistChatCleanupWorker.enqueue(context)
                                                             } }
+                                                                .onSuccess {
+                                                                    messages = messages.filterNot { current -> current.id == message.id }
+                                                                    if (editing?.id == message.id) editing = null
+                                                                }
                                                                 .onFailure { error = it.message ?: "Delete failed." }
                                                             loading = false
                                                         }
@@ -564,19 +699,76 @@ fun MetrolistChatOverlay(
                             }
                         }
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        TextButton(enabled = !loading && !recording, onClick = { imagePicker.launch("image/*") }) { Text("Photo") }
-                        TextButton(enabled = !loading && !recording, onClick = { showGiphySearch = true }) { Text("GIF / Stickers") }
-                        TextButton(enabled = !loading && !recording, onClick = { videoPicker.launch("video/*") }) { Text("Video") }
-                        TextButton(enabled = !loading && !recording, onClick = { stickerPicker.launch("image/*") }) { Text("Sticker") }
-                        TextButton(enabled = !loading, onClick = {
-                            if (recording) stopAndSendVoiceNote()
-                            else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startVoiceRecording()
-                            else microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
-                        }) { Text(if (recording) "■ Send VN" else "🎙 VN") }
+                    if (showAttachments) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    TextButton(
+                                        enabled = !loading && !recording,
+                                        onClick = { showAttachments = false; imagePicker.launch("image/*") },
+                                    ) { Text("▧  Photo") }
+                                    TextButton(
+                                        enabled = !loading && !recording,
+                                        onClick = { showAttachments = false; videoPicker.launch("video/*") },
+                                    ) { Text("▣  Video") }
+                                    TextButton(
+                                        enabled = !loading && !recording,
+                                        onClick = { showAttachments = false; showGiphySearch = true },
+                                    ) { Text("GIF") }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    TextButton(
+                                        enabled = !loading && !recording,
+                                        onClick = { showAttachments = false; stickerPicker.launch("image/*") },
+                                    ) { Text("Sticker") }
+                                    TextButton(
+                                        enabled = !loading,
+                                        onClick = {
+                                            showAttachments = false
+                                            if (recording) stopAndSendVoiceNote()
+                                            else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startVoiceRecording()
+                                            else microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+                                        },
+                                    ) { Text(if (recording) "■ Send voice note" else "🎙 Voice note") }
+                                }
+                            }
+                        }
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        TextButton(onClick = { showStickers = !showStickers }, enabled = !loading) { Text("😊 Stickers") }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        IconButton(
+                            enabled = !loading && !recording,
+                            onClick = { showAttachments = !showAttachments; showStickers = false },
+                        ) {
+                            Text("＋", style = MaterialTheme.typography.headlineSmall)
+                        }
+                        IconButton(
+                            enabled = !loading,
+                            onClick = { showStickers = !showStickers; showAttachments = false },
+                        ) {
+                            Text("☺", style = MaterialTheme.typography.headlineSmall)
+                        }
+                        Text(
+                            if (recording) "Recording voice note…" else "Attachments and stickers",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     if (showStickers) {
                         Row(
@@ -599,31 +791,71 @@ fun MetrolistChatOverlay(
                             }
                         }
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(callState, modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        TextButton(enabled = voiceCallManager != null && !recording && !callState.contains("Preparing group voice"), onClick = {
-                            if (groupVoiceActive) {
-                                scope.launch {
-                                    runCatching { voiceCallManager?.leave() }
-                                    callMuted = false
-                                    MetrolistVoiceCallService.stop(context)
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text("●", color = MaterialTheme.colorScheme.primary)
+                                Text(
+                                    "Group voice",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Spacer(modifier = Modifier.weight(1f))
+                                Text(
+                                    if (groupVoiceActive) "Connected" else "Not connected",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Text(
+                                callState,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TextButton(
+                                    enabled = voiceCallManager != null && !recording && !callState.contains("Preparing group voice"),
+                                    onClick = {
+                                        if (groupVoiceActive) {
+                                            scope.launch {
+                                                runCatching { voiceCallManager?.leave() }
+                                                callMuted = false
+                                                MetrolistVoiceCallService.stop(context)
+                                            }
+                                        } else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                            runCatching { MetrolistVoiceCallService.start(context) }
+                                                .onSuccess {
+                                                    scope.launch {
+                                                        runCatching { voiceCallManager?.join() }
+                                                            .onFailure { error = it.message ?: "Couldn't join group voice." }
+                                                    }
+                                                }
+                                                .onFailure { error = it.message ?: "Couldn't start the call service." }
+                                        } else callMicrophonePermission.launch(Manifest.permission.RECORD_AUDIO)
+                                    },
+                                ) { Text(if (groupVoiceActive) "Leave call" else "Join group voice") }
+                                if (groupVoiceActive) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    TextButton(onClick = {
+                                        callMuted = !callMuted
+                                        scope.launch { runCatching { voiceCallManager?.setMuted(callMuted) } }
+                                    }) { Text(if (callMuted) "Unmute" else "Mute") }
                                 }
-                            } else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                                runCatching { MetrolistVoiceCallService.start(context) }
-                                    .onSuccess {
-                                        scope.launch {
-                                            runCatching { voiceCallManager?.join() }
-                                                .onFailure { error = it.message ?: "Couldn't join group voice." }
-                                        }
-                                    }
-                                    .onFailure { error = it.message ?: "Couldn't start the call service." }
-                            } else callMicrophonePermission.launch(Manifest.permission.RECORD_AUDIO)
-                        }) { Text(if (groupVoiceActive) "Leave call" else "👥 Group Voice") }
-                        if (groupVoiceActive) {
-                            TextButton(onClick = {
-                                callMuted = !callMuted
-                                scope.launch { runCatching { voiceCallManager?.setMuted(callMuted) } }
-                            }) { Text(if (callMuted) "Unmute" else "Mute") }
+                            }
                         }
                     }
                     Row(
@@ -661,8 +893,60 @@ fun MetrolistChatOverlay(
                         }
                     }
                 }
+                }
             }
         }
+    }
+
+    if (editing != null) {
+        AlertDialog(
+            onDismissRequest = { if (!loading) editing = null },
+            title = { Text("Edit message") },
+            text = {
+                OutlinedTextField(
+                    value = editText,
+                    onValueChange = { editText = it.take(5000) },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("Message...") },
+                    maxLines = 5,
+                    enabled = !loading,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !loading && editText.isNotBlank(),
+                    onClick = {
+                        val target = editing ?: return@TextButton
+                        val current = activeSession
+                        val room = activeRoomId
+                        if (current == null || room == null) return@TextButton
+                        val updatedText = editText.trim()
+                        scope.launch {
+                            loading = true
+                            runCatching {
+                                withContext(Dispatchers.IO) {
+                                    val fresh = chatAuth.refreshGuestSession(current)
+                                    repository.editText(fresh, target.id, updatedText)
+                                    repository.fetchMessages(fresh, room)
+                                }
+                            }.onSuccess {
+                                messages = it
+                                editing = null
+                                error = null
+                            }.onFailure {
+                                error = it.message ?: "Couldn't edit message."
+                            }
+                            loading = false
+                        }
+                    },
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(enabled = !loading, onClick = { editing = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 
     if (showGiphySearch) {
