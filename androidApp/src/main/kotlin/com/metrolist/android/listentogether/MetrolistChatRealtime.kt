@@ -37,12 +37,12 @@ class MetrolistChatRealtime {
         val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
         val currentSession = AtomicReference(initialSession)
         val currentSocket = AtomicReference<WebSocket?>(null)
-        val online = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val online = mutableMapOf<String, MutableSet<String>>()
         val reconnectPending = AtomicBoolean(false)
         val presenceTracked = AtomicBoolean(false)
         val messageRefreshPending = AtomicBoolean(false)
         val joinRef = AtomicReference("1")
-        var retrySeconds = 1L
+        val retrySeconds = java.util.concurrent.atomic.AtomicLong(1L)
 
         fun send(event: String, payload: JSONObject, topicName: String = topic, join: String? = joinRef.get()) {
             val ref = refs.getAndIncrement().toString()
@@ -58,31 +58,34 @@ class MetrolistChatRealtime {
         fun scheduleReconnect(reason: String? = null) {
             if (closed.get() || !reconnectPending.compareAndSet(false, true)) return
             if (reason != null) onError(reason)
-            val wait = retrySeconds
-            retrySeconds = (retrySeconds * 2).coerceAtMost(30L)
-            scheduler.schedule({ if (!closed.get()) connect() }, wait, TimeUnit.SECONDS)
+            val wait = retrySeconds.getAndUpdate { (it * 2).coerceAtMost(30L) }
+            try {
+                scheduler.schedule({ if (!closed.get()) connect() }, wait, TimeUnit.SECONDS)
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                reconnectPending.set(false)
+            }
         }
 
-        connect = {
+        connect = connectBlock@{
             if (!closed.get()) {
                 reconnectPending.set(false)
                 currentSocket.getAndSet(null)?.cancel()
                 try {
                     currentSession.set(refreshSession())
+                    if (closed.get()) return@connectBlock
                     val request = Request.Builder()
                         .url("$REALTIME_URL?apikey=$SUPABASE_PUBLISHABLE_KEY&vsn=1.0.0")
                         .build()
-                    currentSocket.set(client.newWebSocket(request, object : WebSocketListener() {
+                    val socket = client.newWebSocket(request, object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: Response) {
-                            if (currentSocket.get() !== webSocket) {
+                            if (closed.get() || currentSocket.get() !== webSocket) {
                                 webSocket.cancel()
                                 return
                             }
-                            retrySeconds = 1L
                             presenceTracked.set(false)
                             online.clear()
                             val changes = JSONArray()
-                            listOf("INSERT", "UPDATE", "DELETE").forEach { event ->
+                            listOf("INSERT", "UPDATE").forEach { event ->
                                 changes.put(
                                     JSONObject().put("event", event).put("schema", "public")
                                         .put("table", "lt_messages").put("filter", "room_id=eq.$roomId"),
@@ -100,7 +103,7 @@ class MetrolistChatRealtime {
                         }
 
                         override fun onMessage(webSocket: WebSocket, text: String) {
-                            if (currentSocket.get() !== webSocket) return
+                            if (closed.get() || currentSocket.get() !== webSocket) return
                             runCatching { JSONObject(text) }.onSuccess { message ->
                                 when (message.optString("event")) {
                                     "phx_reply" -> {
@@ -133,6 +136,7 @@ class MetrolistChatRealtime {
                                                 onError(error)
                                             }
                                         } else if (payload?.optString("status") == "ok" && message.optString("ref") == joinRef.get()) {
+                                            retrySeconds.set(1L)
                                             onMessage.invoke()
                                             if (presenceTracked.compareAndSet(false, true)) {
                                                 val track = JSONObject().put("type", "presence").put("event", "track")
@@ -141,7 +145,10 @@ class MetrolistChatRealtime {
                                             }
                                         }
                                     }
-                                    "postgres_changes" -> {
+                                    "postgres_changes", "broadcast" -> {
+                                        if (message.optString("event") == "broadcast" &&
+                                            message.optJSONObject("payload")?.optString("event") != "lt_message_deleted"
+                                        ) return@onSuccess
                                         if (messageRefreshPending.compareAndSet(false, true)) {
                                             scheduler.schedule({
                                                 messageRefreshPending.set(false)
@@ -152,16 +159,44 @@ class MetrolistChatRealtime {
                                     "presence_state" -> {
                                         val state = message.optJSONObject("payload") ?: JSONObject()
                                         online.clear()
-                                        state.keys().forEach { online.add(it) }
-                                        onPresence(online.toSet())
+                                        state.keys().forEach { key ->
+                                            val metas = state.optJSONObject(key)?.optJSONArray("metas")
+                                            val refs = mutableSetOf<String>()
+                                            if (metas != null) {
+                                                for (i in 0 until metas.length()) {
+                                                    val ref = metas.optJSONObject(i)?.optString("phx_ref").orEmpty()
+                                                    if (ref.isNotBlank()) refs.add(ref)
+                                                }
+                                            }
+                                            if (refs.isNotEmpty()) online[key] = refs
+                                        }
+                                        onPresence(online.keys.toSet())
                                     }
                                     "presence_diff" -> {
                                         val payload = message.optJSONObject("payload") ?: JSONObject()
                                         val joins = payload.optJSONObject("joins") ?: JSONObject()
                                         val leaves = payload.optJSONObject("leaves") ?: JSONObject()
-                                        joins.keys().forEach { online.add(it) }
-                                        leaves.keys().forEach { online.remove(it) }
-                                        onPresence(online.toSet())
+                                        joins.keys().forEach { key ->
+                                            val metas = joins.optJSONObject(key)?.optJSONArray("metas")
+                                            if (metas != null) {
+                                                val refs = online.getOrPut(key) { mutableSetOf() }
+                                                for (i in 0 until metas.length()) {
+                                                    val ref = metas.optJSONObject(i)?.optString("phx_ref").orEmpty()
+                                                    if (ref.isNotBlank()) refs.add(ref)
+                                                }
+                                            }
+                                        }
+                                        leaves.keys().forEach { key ->
+                                            val metas = leaves.optJSONObject(key)?.optJSONArray("metas")
+                                            val refs = online[key]
+                                            if (metas != null && refs != null) {
+                                                for (i in 0 until metas.length()) {
+                                                    refs.remove(metas.optJSONObject(i)?.optString("phx_ref").orEmpty())
+                                                }
+                                                if (refs.isEmpty()) online.remove(key)
+                                            }
+                                        }
+                                        onPresence(online.filterValues { it.isNotEmpty() }.keys.toSet())
                                     }
                                     "phx_error", "phx_close" -> scheduleReconnect("Realtime channel disconnected; reconnecting…")
                                 }
@@ -175,7 +210,12 @@ class MetrolistChatRealtime {
                         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                             if (currentSocket.get() === webSocket) scheduleReconnect("Realtime connection closed; reconnecting…")
                         }
-                    }))
+                    })
+                    currentSocket.set(socket)
+                    if (closed.get()) {
+                        currentSocket.compareAndSet(socket, null)
+                        socket.cancel()
+                    }
                 } catch (error: Throwable) {
                     scheduleReconnect(error.message ?: "Couldn't refresh chat connection.")
                 }
@@ -198,6 +238,11 @@ class MetrolistChatRealtime {
         scheduler.scheduleAtFixedRate({
             if (!closed.get()) send("heartbeat", JSONObject(), topicName = "phoenix", join = null)
         }, 20, 20, TimeUnit.SECONDS)
+
+        // Reconcile deletions and missed events while the chat is subscribed.
+        scheduler.scheduleWithFixedDelay({
+            if (!closed.get()) onMessage.invoke()
+        }, 30, 30, TimeUnit.SECONDS)
 
         return Closeable {
             if (closed.compareAndSet(false, true)) {

@@ -33,6 +33,22 @@ internal class MetrolistChatRoomLifecycle(
 
     private var lastHeartbeatAt: Long? = null
 
+    private val _voiceManager =
+        MutableStateFlow<MetrolistGroupVoiceCallManager?>(null)
+    val voiceManager = _voiceManager.asStateFlow()
+
+    private val _voiceState =
+        MutableStateFlow("Voice calls are ready")
+    val voiceState = _voiceState.asStateFlow()
+
+    private fun releaseVoice() {
+        val previous = _voiceManager.value
+        _voiceManager.value = null
+        previous?.close()
+        _voiceState.value = "Voice calls are ready"
+        runCatching { MetrolistVoiceCallService.stop(appContext) }
+    }
+
     private val _room = MutableStateFlow<Room?>(null)
     val room = _room.asStateFlow()
 
@@ -66,6 +82,7 @@ internal class MetrolistChatRoomLifecycle(
                 previous.listenTogetherUserId != userId
             )
         ) {
+            releaseVoice()
             withContext(Dispatchers.IO) {
                 val fresh = auth.refreshGuestSession(previous.session)
                 repository.leaveRoom(fresh, previous.id)
@@ -93,6 +110,28 @@ internal class MetrolistChatRoomLifecycle(
             }
             _room.value = registered
             lastHeartbeatAt = null
+
+            lateinit var voice: MetrolistGroupVoiceCallManager
+            voice = MetrolistGroupVoiceCallManager(
+                context = appContext,
+                roomId = registered.id,
+                refreshSession = {
+                    auth.refreshGuestSession(registered.session)
+                },
+                onState = { state ->
+                    if (_voiceManager.value === voice) {
+                        _voiceState.value = state
+                        if (state == "Group voice call ended" ||
+                            state.startsWith("Couldn't join group voice")
+                        ) {
+                            runCatching {
+                                MetrolistVoiceCallService.stop(appContext)
+                            }
+                        }
+                    }
+                },
+            )
+            _voiceManager.value = voice
         }
 
         val active = _room.value ?: return
@@ -106,6 +145,7 @@ internal class MetrolistChatRoomLifecycle(
             )
         }
         if (!alive) {
+            releaseVoice()
             _room.value = null
             lastHeartbeatAt = null
             error("Chat membership needs registration.")

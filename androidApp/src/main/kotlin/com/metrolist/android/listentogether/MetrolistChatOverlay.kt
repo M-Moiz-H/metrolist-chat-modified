@@ -46,6 +46,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.collectAsState
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.CancellationException
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -98,11 +102,12 @@ private fun formatChatTimestamp(value: String): String {
     return "Time unavailable"
 }
 @Composable
-fun MetrolistChatOverlay(
+internal fun MetrolistChatOverlay(
     repository: MetrolistChatRepository,
     session: MetrolistChatAuth.GuestSession?,
     roomId: String?,
     username: String,
+    lifecycle: MetrolistChatRoomLifecycle,
 ) {
     var open by remember(roomId) { mutableStateOf(false) }
     var messages by remember(roomId) { mutableStateOf<List<MetrolistChatMessage>>(emptyList()) }
@@ -116,7 +121,7 @@ fun MetrolistChatOverlay(
     var recording by remember(roomId) { mutableStateOf(false) }
     var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
     var recordingFile by remember { mutableStateOf<File?>(null) }
-    var callState by remember(roomId) { mutableStateOf("Voice calls are ready") }
+    val callState by lifecycle.voiceState.collectAsState()
     var showStickers by remember(roomId) { mutableStateOf(false) }
     var showAttachments by remember(roomId) { mutableStateOf(false) }
     var showGiphySearch by remember(roomId) { mutableStateOf(false) }
@@ -125,8 +130,12 @@ fun MetrolistChatOverlay(
     var giphyLoading by remember(roomId) { mutableStateOf(false) }
     var giphyError by remember(roomId) { mutableStateOf<String?>(null) }
     var giphyStickersMode by remember(roomId) { mutableStateOf(false) }
-    var voiceCallManager by remember(roomId) { mutableStateOf<MetrolistGroupVoiceCallManager?>(null) }
-    var callMuted by remember(roomId) { mutableStateOf(false) }
+    val voiceCallManager by lifecycle.voiceManager.collectAsState()
+    var callMuted by remember(roomId, voiceCallManager) {
+        mutableStateOf(voiceCallManager?.isMuted() ?: false)
+    }
+    var muteChanging by remember { mutableStateOf(false) }
+    var callJoining by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val messageListState = remember(roomId) { LazyListState() }
     var hasInitiallyScrolled by remember(roomId) { mutableStateOf(false) }
@@ -146,15 +155,13 @@ fun MetrolistChatOverlay(
     val scope = rememberCoroutineScope()
     val chatAuth = remember(context) { MetrolistChatAuth(context) }
     val realtime = remember { MetrolistChatRealtime() }
+    val refreshMutex = remember(roomId) { Mutex() }
     val activeSession = session
     val activeRoomId = roomId
     val groupVoiceActive = callState.contains("Group voice connected") || callState.contains("Group voice reconnecting")
 
     LaunchedEffect(callState) {
-        if (callState.contains("Call ended") || callState.contains("Call declined") || callState.contains("Group voice call ended") || callState.startsWith("Couldn't join group voice")) {
-            callMuted = false
-            runCatching { MetrolistVoiceCallService.stop(context) }
-        }
+        callMuted = voiceCallManager?.isMuted() ?: false
     }
 
     LaunchedEffect(open) {
@@ -203,6 +210,7 @@ fun MetrolistChatOverlay(
         if (!open || activeRoomId == null || activeSession == null) {
             onDispose { }
         } else {
+            val subscriptionActive = java.util.concurrent.atomic.AtomicBoolean(true)
             val subscription = realtime.subscribeToRoomMessages(
                 initialSession = activeSession,
                 roomId = activeRoomId,
@@ -210,14 +218,24 @@ fun MetrolistChatOverlay(
                 refreshSession = { chatAuth.refreshGuestSession(activeSession) },
                 onMessage = {
                     scope.launch {
-                        runCatching {
-                            val fresh = withContext(Dispatchers.IO) { chatAuth.refreshGuestSession(activeSession) }
-                            withContext(Dispatchers.IO) { repository.fetchMessages(fresh, activeRoomId) }
-                        }.onSuccess {
-                            messages = it
-                            error = null
-                        }.onFailure {
-                            error = it.message ?: "Couldn't refresh chat."
+                        refreshMutex.withLock {
+                            if (!subscriptionActive.get()) return@withLock
+                            try {
+                                val updated = withContext(Dispatchers.IO) {
+                                    val fresh = chatAuth.refreshGuestSession(activeSession)
+                                    repository.fetchMessages(fresh, activeRoomId)
+                                }
+                                if (subscriptionActive.get()) {
+                                    messages = updated
+                                    error = null
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                if (subscriptionActive.get()) {
+                                    error = e.message ?: "Couldn't refresh chat."
+                                }
+                            }
                         }
                     }
                 },
@@ -226,27 +244,9 @@ fun MetrolistChatOverlay(
                     scope.launch { error = "Realtime reconnect needed: $message" }
                 },
             )
-            onDispose { subscription.close() }
-        }
-    }
-
-    DisposableEffect(activeRoomId, activeSession?.userId) {
-        if (activeRoomId == null || activeSession == null) {
-            onDispose { }
-        } else {
-            val manager = MetrolistGroupVoiceCallManager(
-                context = context,
-                roomId = activeRoomId,
-                refreshSession = { chatAuth.refreshGuestSession(activeSession) },
-                onState = { state -> scope.launch { callState = state } },
-            )
-            voiceCallManager = manager
             onDispose {
-                manager.close()
-                runCatching { MetrolistVoiceCallService.stop(context) }
-                if (voiceCallManager === manager) voiceCallManager = null
-                callMuted = false
-                callState = "Voice calls are ready"
+                subscriptionActive.set(false)
+                subscription.close()
             }
         }
     }
@@ -315,14 +315,30 @@ fun MetrolistChatOverlay(
     }
     val callMicrophonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
-            runCatching { MetrolistVoiceCallService.start(context) }
-                .onSuccess {
+            if (!callJoining) {
+                val manager = voiceCallManager
+                if (manager != null) {
+                    callJoining = true
                     scope.launch {
-                        runCatching { voiceCallManager?.join() }
-                            .onFailure { error = it.message ?: "Couldn't join group voice." }
+                        var connected = false
+                        try {
+                            MetrolistVoiceCallService.start(context)
+                            manager.join()
+                            callMuted = false
+                            connected = true
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            error = e.message ?: "Couldn't join group voice."
+                        } finally {
+                            if (!connected) {
+                                MetrolistVoiceCallService.stop(context)
+                            }
+                            callJoining = false
+                        }
                     }
                 }
-                .onFailure { error = it.message ?: "Couldn't start the call service." }
+            }
         } else {
             error = "Microphone permission is required for group voice calls."
         }
@@ -457,10 +473,25 @@ fun MetrolistChatOverlay(
                     ) {
                         TextButton(onClick = { open = true }) { Text("Open chat") }
                         Spacer(modifier = Modifier.weight(1f))
-                        TextButton(onClick = {
-                            callMuted = !callMuted
-                            scope.launch { runCatching { voiceCallManager?.setMuted(callMuted) } }
-                        }) { Text(if (callMuted) "Unmute" else "Mute") }
+                        TextButton(enabled = !muteChanging, onClick = {
+                            val manager = voiceCallManager
+                            if (manager != null && !muteChanging) {
+                                val targetMuted = !callMuted
+                                muteChanging = true
+                                scope.launch {
+                                    try {
+                                        manager.setMuted(targetMuted)
+                                        callMuted = targetMuted
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        error = e.message ?: "Couldn\'t change microphone state."
+                                    } finally {
+                                        muteChanging = false
+                                    }
+                                }
+                            }
+                        }) { Text(if (muteChanging) "Please wait…" else if (callMuted) "Unmute" else "Mute") }
                         TextButton(onClick = {
                             scope.launch {
                                 runCatching { voiceCallManager?.leave() }
@@ -837,23 +868,54 @@ fun MetrolistChatOverlay(
                                                 MetrolistVoiceCallService.stop(context)
                                             }
                                         } else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                                            runCatching { MetrolistVoiceCallService.start(context) }
-                                                .onSuccess {
+                                            if (!callJoining) {
+                                                val manager = voiceCallManager
+                                                if (manager != null) {
+                                                    callJoining = true
                                                     scope.launch {
-                                                        runCatching { voiceCallManager?.join() }
-                                                            .onFailure { error = it.message ?: "Couldn't join group voice." }
+                                                        var connected = false
+                                                        try {
+                                                            MetrolistVoiceCallService.start(context)
+                                                            manager.join()
+                                                            callMuted = false
+                                                            connected = true
+                                                        } catch (e: CancellationException) {
+                                                            throw e
+                                                        } catch (e: Exception) {
+                                                            error = e.message ?: "Couldn't join group voice."
+                                                        } finally {
+                                                            if (!connected) {
+                                                                MetrolistVoiceCallService.stop(context)
+                                                            }
+                                                            callJoining = false
+                                                        }
                                                     }
                                                 }
-                                                .onFailure { error = it.message ?: "Couldn't start the call service." }
+                                            }
                                         } else callMicrophonePermission.launch(Manifest.permission.RECORD_AUDIO)
                                     },
-                                ) { Text(if (groupVoiceActive) "Leave call" else "Join group voice") }
+                                ) { Text(if (callJoining) "Connecting…" else if (groupVoiceActive) "Leave call" else "Join group voice") }
                                 if (groupVoiceActive) {
                                     Spacer(modifier = Modifier.weight(1f))
-                                    TextButton(onClick = {
-                                        callMuted = !callMuted
-                                        scope.launch { runCatching { voiceCallManager?.setMuted(callMuted) } }
-                                    }) { Text(if (callMuted) "Unmute" else "Mute") }
+                                    TextButton(enabled = !muteChanging, onClick = {
+                                        val manager = voiceCallManager
+                                        if (manager != null && !muteChanging) {
+                                            val targetMuted = !callMuted
+                                            muteChanging = true
+                                            scope.launch {
+                                                try {
+                                                    manager.setMuted(targetMuted)
+                                                    callMuted = targetMuted
+                                                } catch (e: CancellationException) {
+                                                    throw e
+                                                } catch (e: Exception) {
+                                                    error = e.message ?: "Couldn\'t change microphone state."
+                                                } finally {
+                                                    muteChanging = false
+                                                }
+                                            }
+                                        }
+                                    }) { Text(if (muteChanging) "Please wait…" else if (callMuted) "Unmute" else "Mute") }
                                 }
                             }
                         }

@@ -81,7 +81,7 @@ class MetrolistVoiceCallService : Service() {
         }
 
         fun stop(context: Context) {
-            context.startService(Intent(context, MetrolistVoiceCallService::class.java).setAction(ACTION_STOP))
+            context.stopService(Intent(context, MetrolistVoiceCallService::class.java))
         }
     }
 }

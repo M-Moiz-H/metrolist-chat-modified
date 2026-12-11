@@ -129,6 +129,7 @@ fun ListenTogetherScreen(
             chatRoom.listenTogetherUserId == currentUserId
         ) {
             MetrolistChatOverlay(
+                lifecycle = chatLifecycle,
                 repository = chatLifecycle.repository,
                 session = chatRoom.session,
                 roomId = chatRoom.id,

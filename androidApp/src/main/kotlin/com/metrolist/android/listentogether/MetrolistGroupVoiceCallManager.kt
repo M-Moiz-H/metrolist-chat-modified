@@ -36,7 +36,10 @@ class MetrolistGroupVoiceCallManager(
     private var eventJob: Job? = null
     private val lifecycleMutex = Mutex()
     @Volatile private var joined = false
+    @Volatile private var microphoneMuted = false
     @Volatile private var closed = false
+
+    fun isMuted(): Boolean = microphoneMuted
 
     suspend fun join() {
         lifecycleMutex.withLock {
@@ -49,8 +52,16 @@ class MetrolistGroupVoiceCallManager(
                             when (event) {
                                 is RoomEvent.ParticipantConnected -> onState("Group voice connected · ${room.remoteParticipants.size + 1} participants")
                                 is RoomEvent.ParticipantDisconnected -> onState("Group voice connected · ${room.remoteParticipants.size + 1} participants")
+                                is RoomEvent.Disconnected -> {
+                                    joined = false
+                                    microphoneMuted = false
+                                    onState("Group voice call ended")
+                                }
                                 is RoomEvent.Reconnecting -> onState("Group voice reconnecting…")
-                                is RoomEvent.Reconnected -> onState("Group voice connected · microphone on")
+                                is RoomEvent.Reconnected -> onState(
+                                    if (microphoneMuted) "Group voice connected · muted"
+                                    else "Group voice connected · microphone on",
+                                )
                                 is RoomEvent.FailedToConnect -> onState("Couldn't join group voice: ${event.error.message ?: "connection failed"}")
                                 else -> Unit
                             }
@@ -64,6 +75,7 @@ class MetrolistGroupVoiceCallManager(
                 check(room.localParticipant.setMicrophoneEnabled(true)) {
                     "Microphone couldn't be published."
                 }
+                microphoneMuted = false
                 joined = true
                 onState("Group voice connected · ${room.remoteParticipants.size + 1} participants")
             } catch (error: Throwable) {
@@ -83,14 +95,18 @@ class MetrolistGroupVoiceCallManager(
             joined = false
             runCatching { room.localParticipant.setMicrophoneEnabled(false) }
             runCatching { room.disconnect() }
+            microphoneMuted = false
             onState("Group voice call ended")
         }
     }
 
     suspend fun setMuted(muted: Boolean) {
         lifecycleMutex.withLock {
-            if (closed || !joined) return@withLock
-            room.localParticipant.setMicrophoneEnabled(!muted)
+            check(!closed && joined) { "Voice call is not connected." }
+            check(room.localParticipant.setMicrophoneEnabled(!muted)) {
+                "Couldn't change microphone state."
+            }
+            microphoneMuted = muted
             onState(
                 if (muted) "Group voice connected · muted"
                 else "Group voice connected · microphone on",
