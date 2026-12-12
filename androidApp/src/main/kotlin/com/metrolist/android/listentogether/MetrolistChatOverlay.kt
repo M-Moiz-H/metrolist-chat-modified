@@ -24,6 +24,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import android.Manifest
 import android.content.pm.PackageManager
 import android.media.MediaPlayer
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.PlaybackException
+import androidx.media3.ui.PlayerView
+import androidx.compose.material3.LinearProgressIndicator
 import android.media.AudioAttributes
 import android.media.MediaRecorder
 import android.os.Build
@@ -122,6 +129,27 @@ internal fun MetrolistChatOverlay(
     var messages by remember(roomId) { mutableStateOf<List<MetrolistChatMessage>>(emptyList()) }
     var draft by remember(roomId) { mutableStateOf("") }
     var loading by remember(roomId) { mutableStateOf(false) }
+    val uploadProgress = remember(roomId) {
+        java.util.concurrent.atomic.AtomicInteger(-1)
+    }
+    var visibleUploadProgress by remember(roomId) {
+        mutableStateOf(-1)
+    }
+    var selectedVideo by remember(roomId) {
+        mutableStateOf<Pair<String, String>?>(null)
+    }
+
+    LaunchedEffect(loading) {
+        if (loading) {
+            while (true) {
+                visibleUploadProgress = uploadProgress.get()
+                delay(150L)
+            }
+        } else {
+            uploadProgress.set(-1)
+            visibleUploadProgress = -1
+        }
+    }
     var error by remember(roomId) { mutableStateOf<String?>(null) }
     var editing by remember(roomId) { mutableStateOf<MetrolistChatMessage?>(null) }
     var editText by remember(roomId) { mutableStateOf("") }
@@ -215,7 +243,15 @@ internal fun MetrolistChatOverlay(
 
     LaunchedEffect(groupVoiceActive, callJoining, recording) {
         if (groupVoiceActive || callJoining || recording) {
+            selectedVideo = null
             stopVoiceNotePlayback()
+        }
+    }
+
+    LaunchedEffect(messages, selectedVideo) {
+        val selected = selectedVideo
+        if (selected != null && messages.none { it.id == selected.first }) {
+            selectedVideo = null
         }
     }
 
@@ -228,6 +264,7 @@ internal fun MetrolistChatOverlay(
 
     LaunchedEffect(open) {
         if (!open) {
+            selectedVideo = null
             stopVoiceNotePlayback()
             onlineUsers = emptySet()
             onlineNames = emptyList()
@@ -421,6 +458,7 @@ internal fun MetrolistChatOverlay(
             loading = true
             runCatching {
                 withContext(Dispatchers.IO) {
+                    uploadProgress.set(0)
                     repository.uploadMedia(
                         chatAuth.refreshGuestSession(activeSession),
                         activeRoomId,
@@ -428,6 +466,7 @@ internal fun MetrolistChatOverlay(
                         "audio/mp4",
                         "voice",
                         "m4a",
+                        onProgress = { uploadProgress.set(it) },
                     )
                     repository.fetchMessages(chatAuth.refreshGuestSession(activeSession), activeRoomId)
                 }
@@ -527,6 +566,7 @@ internal fun MetrolistChatOverlay(
                             }
                         } ?: throw IllegalStateException("Couldn't read the selected file.")
 
+                        uploadProgress.set(0)
                         repository.uploadMedia(
                             chatAuth.refreshGuestSession(current),
                             currentRoom,
@@ -534,6 +574,7 @@ internal fun MetrolistChatOverlay(
                             mime,
                             if (mime == "image/gif" && expectedType != "sticker") "gif" else expectedType,
                             ext,
+                            onProgress = { uploadProgress.set(it) },
                         )
                         repository.fetchMessages(chatAuth.refreshGuestSession(current), currentRoom)
                     } finally {
@@ -773,6 +814,7 @@ internal fun MetrolistChatOverlay(
                                                     val selected = voiceNoteId == message.id
                                                     TextButton(
                                                         enabled = mediaUrl != null &&
+                                                            selectedVideo == null &&
                                                             !recording &&
                                                             !groupVoiceActive &&
                                                             !callJoining,
@@ -844,19 +886,28 @@ internal fun MetrolistChatOverlay(
                                                         modifier = Modifier.fillMaxWidth().height(180.dp),
                                                     )
                                                 message.type == "video" ->
-                                                    TextButton(enabled = mediaUrl != null, onClick = {
-                                                        mediaUrl?.let { url ->
-                                                            runCatching {
-                                                                context.startActivity(
-                                                                    Intent(Intent.ACTION_VIEW).apply {
-                                                                        setDataAndType(Uri.parse(url), message.mediaType ?: "video/mp4")
-                                                                    },
-                                                                )
-                                                            }.onFailure {
-                                                                error = "No compatible video player could open this attachment."
+                                                    TextButton(
+                                                        enabled = mediaUrl != null &&
+                                                            !recording &&
+                                                            !groupVoiceActive &&
+                                                            !callJoining,
+                                                        onClick = {
+                                                            mediaUrl?.let { url ->
+                                                                stopVoiceNotePlayback()
+                                                                selectedVideo = message.id to url
                                                             }
-                                                        }
-                                                    }) { Text(if (mediaUrl == null) "Preparing video…" else "▶ Open video") }
+                                                        },
+                                                    ) {
+                                                        Text(
+                                                            when {
+                                                                groupVoiceActive || callJoining ->
+                                                                    "Available after call"
+                                                                mediaUrl == null ->
+                                                                    "Preparing video…"
+                                                                else -> "▶ Watch video"
+                                                            },
+                                                        )
+                                                    }
                                             }
                                         }
                                         if (message.editedAt != null) {
@@ -1169,6 +1220,25 @@ internal fun MetrolistChatOverlay(
                             }
                         }
                     }
+                    if (loading && visibleUploadProgress >= 0) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                if (visibleUploadProgress < 100)
+                                    "Uploading… $visibleUploadProgress%"
+                                else "Finishing attachment…",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                            LinearProgressIndicator(
+                                progress = {
+                                    visibleUploadProgress.coerceIn(0, 100) / 100f
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1263,6 +1333,17 @@ internal fun MetrolistChatOverlay(
                 }
             },
         )
+    }
+
+    if (open && selectedVideo != null &&
+        !groupVoiceActive && !callJoining && !recording
+    ) {
+        selectedVideo?.let { selected ->
+            ChatVideoViewer(
+                url = selected.second,
+                onClose = { selectedVideo = null },
+            )
+        }
     }
 
     if (showGiphySearch) {
@@ -1407,6 +1488,116 @@ private fun ChatComposerIcon(kind: String) {
                 line(0.12f, 0.85f, 0.28f, 0.50f)
                 line(0.28f, 0.50f, 0.12f, 0.15f)
                 line(0.28f, 0.50f, 0.88f, 0.50f)
+            }
+        }
+    }
+}
+
+
+@androidx.annotation.OptIn(
+    androidx.media3.common.util.UnstableApi::class
+)
+@Composable
+private fun ChatVideoViewer(
+    url: String,
+    onClose: () -> Unit,
+) {
+    val context = LocalContext.current
+    var playbackError by remember(url) {
+        mutableStateOf<String?>(null)
+    }
+    var muted by remember(url) { mutableStateOf(true) }
+
+    val videoPlayer = remember(url, context) {
+        ExoPlayer.Builder(context).build().apply {
+            setAudioAttributes(
+                androidx.media3.common.AudioAttributes.DEFAULT,
+                false,
+            )
+            volume = 0f
+            setMediaItem(MediaItem.fromUri(url))
+        }
+    }
+
+    DisposableEffect(videoPlayer) {
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                playbackError = error.message ?: "Video playback failed."
+            }
+        }
+
+        videoPlayer.addListener(listener)
+        videoPlayer.prepare()
+
+        onDispose {
+            videoPlayer.removeListener(listener)
+            videoPlayer.release()
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+        ),
+    ) {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Chat video",
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                    TextButton(onClick = onClose) {
+                        Text("Close")
+                    }
+                }
+
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            player = videoPlayer
+                            useController = true
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    update = { view ->
+                        view.player = videoPlayer
+                    },
+                )
+
+                playbackError?.let {
+                    Text(
+                        it,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    TextButton(onClick = {
+                        playbackError = null
+                        videoPlayer.prepare()
+                    }) {
+                        Text("Retry")
+                    }
+                }
+
+                TextButton(onClick = {
+                    muted = !muted
+                    videoPlayer.volume = if (muted) 0f else 1f
+                }) {
+                    Text(if (muted) "Enable video sound" else "Mute video")
+                }
+
+                Text(
+                    "Video sound is muted by default to avoid interrupting music.",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

@@ -237,6 +237,7 @@ class MetrolistChatRepository {
         mimeType: String,
         messageType: String,
         extension: String,
+        onProgress: (Int) -> Unit = {},
     ) {
         require(messageType in setOf("image", "video", "voice", "gif", "sticker"))
         require(file.isFile && file.length() in 1..(50L * 1024 * 1024)) {
@@ -256,7 +257,33 @@ class MetrolistChatRepository {
             .header("Authorization", "Bearer ${session.accessToken}")
             .header("Content-Type", mimeType)
             .header("x-upsert", "false")
-            .post(file.asRequestBody(mimeType.toMediaType()))
+            .post(object : okhttp3.RequestBody() {
+                override fun contentType() = mimeType.toMediaType()
+                override fun contentLength() = size
+
+                override fun writeTo(sink: okio.BufferedSink) {
+                    var sent = 0L
+                    var lastPercent = -1
+                    val buffer = ByteArray(64 * 1024)
+
+                    file.inputStream().use { input ->
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            sink.write(buffer, 0, count)
+                            sent += count
+
+                            val percent = ((sent * 100L) / size)
+                                .toInt().coerceIn(0, 100)
+
+                            if (percent != lastPercent) {
+                                lastPercent = percent
+                                onProgress(percent)
+                            }
+                        }
+                    }
+                }
+            })
             .build()
 
         uploadClient.newCall(upload).execute().use { response ->
