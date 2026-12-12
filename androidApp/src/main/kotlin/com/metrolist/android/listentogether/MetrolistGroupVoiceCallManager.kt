@@ -43,7 +43,8 @@ class MetrolistGroupVoiceCallManager(
 
     suspend fun join() {
         lifecycleMutex.withLock {
-            if (closed || joined) return@withLock
+            check(!closed) { "Voice call was closed." }
+            if (joined) return@withLock
             onState("Preparing group voice call…")
             try {
                 if (eventJob == null) {
@@ -80,6 +81,7 @@ class MetrolistGroupVoiceCallManager(
                 onState("Group voice connected · ${room.remoteParticipants.size + 1} participants")
             } catch (error: Throwable) {
                 joined = false
+                microphoneMuted = false
                 runCatching { room.disconnect() }
                 if (!closed) {
                     onState("Couldn't join group voice: ${error.message ?: "connection failed"}")
@@ -144,7 +146,10 @@ class MetrolistGroupVoiceCallManager(
                     joined = false
                     runCatching { room.disconnect() }
                 }
+                microphoneMuted = false
                 runCatching { room.release() }
+                client.dispatcher.cancelAll()
+                client.connectionPool.evictAll()
                 client.dispatcher.executorService.shutdown()
             }
             eventScope.cancel()

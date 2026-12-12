@@ -555,7 +555,7 @@ internal fun MetrolistChatOverlay(
                         Text("${messages.size} recent messages · ${onlineUsers.size} online", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (onlineNames.isNotEmpty()) Text(onlineNames.joinToString(" · "), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                     }
-                    IconButton(onClick = { open = false }) {
+                    TextButton(onClick = { open = false }) {
                         Text("Close")
                     }
                 }
@@ -576,7 +576,7 @@ internal fun MetrolistChatOverlay(
                                 horizontalArrangement = if (own) Arrangement.End else Arrangement.Start,
                             ) {
                                 Surface(
-                                    modifier = Modifier.fillMaxWidth(0.88f),
+                                    modifier = Modifier.fillMaxWidth(0.82f),
                                     shape = RoundedCornerShape(18.dp),
                                     color = if (own) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                                 ) {
@@ -651,7 +651,7 @@ internal fun MetrolistChatOverlay(
                                                     }
                                                     TextButton(enabled = mediaUrl != null, onClick = {
                                                         val url = mediaUrl ?: return@TextButton
-                                                        if (playing) {
+                                                        if (player != null) {
                                                             runCatching { player?.stop() }
                                                             runCatching { player?.release() }
                                                             player = null
@@ -662,12 +662,26 @@ internal fun MetrolistChatOverlay(
                                                                     setDataSource(url)
                                                                     setOnCompletionListener { playing = false; release(); player = null }
                                                                     setOnErrorListener { mp, _, _ -> playing = false; mp.release(); player = null; true }
-                                                                    setOnPreparedListener { it.start(); playing = true }
+                                                                    setOnPreparedListener {
+                                                                        if (player === it) {
+                                                                            it.start()
+                                                                            playing = true
+                                                                        }
+                                                                    }
                                                                     prepareAsync()
                                                                 }
                                                             }.onFailure { error = it.message ?: "Couldn't play voice note." }
                                                         }
-                                                    }) { Text(if (playing) "■ Stop voice note" else if (mediaUrl == null) "Preparing voice note…" else "▶ Play voice note") }
+                                                    }) {
+                                                        Text(
+                                                            when {
+                                                                playing -> "■ Stop voice note"
+                                                                player != null -> "Cancel loading"
+                                                                mediaUrl == null -> "Preparing voice note…"
+                                                                else -> "▶ Play voice note"
+                                                            },
+                                                        )
+                                                    }
                                                 }
                                                 message.type in setOf("image", "gif", "sticker") && mediaUrl != null ->
                                                     AsyncImage(
@@ -679,7 +693,15 @@ internal fun MetrolistChatOverlay(
                                                 message.type == "video" ->
                                                     TextButton(enabled = mediaUrl != null, onClick = {
                                                         mediaUrl?.let { url ->
-                                                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                                                            runCatching {
+                                                                context.startActivity(
+                                                                    Intent(Intent.ACTION_VIEW).apply {
+                                                                        setDataAndType(Uri.parse(url), message.mediaType ?: "video/mp4")
+                                                                    },
+                                                                )
+                                                            }.onFailure {
+                                                                error = "No compatible video player could open this attachment."
+                                                            }
                                                         }
                                                     }) { Text(if (mediaUrl == null) "Preparing video…" else "▶ Open video") }
                                             }
@@ -695,15 +717,17 @@ internal fun MetrolistChatOverlay(
                                         if (own) {
                                             Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
                                                 if (message.type == "text") {
-                                                    IconButton(
+                                                    TextButton(
+                                                        enabled = !loading,
                                                         onClick = {
                                                             editing = message
                                                             editText = message.body.orEmpty()
                                                         },
-                                                        modifier = Modifier.size(32.dp),
+                                                        modifier = Modifier.height(48.dp),
                                                     ) { Text("Edit") }
                                                 }
-                                                IconButton(
+                                                TextButton(
+                                                    enabled = !loading,
                                                     onClick = {
                                                         scope.launch {
                                                             loading = true
@@ -721,7 +745,7 @@ internal fun MetrolistChatOverlay(
                                                             loading = false
                                                         }
                                                     },
-                                                    modifier = Modifier.size(32.dp),
+                                                    modifier = Modifier.height(48.dp),
                                                 ) { Text("Delete") }
                                             }
                                         }
@@ -747,11 +771,11 @@ internal fun MetrolistChatOverlay(
                                     TextButton(
                                         enabled = !loading && !recording,
                                         onClick = { showAttachments = false; imagePicker.launch("image/*") },
-                                    ) { Text("▧  Photo") }
+                                    ) { Text("Photo") }
                                     TextButton(
                                         enabled = !loading && !recording,
                                         onClick = { showAttachments = false; videoPicker.launch("video/*") },
-                                    ) { Text("▣  Video") }
+                                    ) { Text("Video") }
                                     TextButton(
                                         enabled = !loading && !recording,
                                         onClick = { showAttachments = false; showGiphySearch = true },
