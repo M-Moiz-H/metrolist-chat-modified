@@ -29,6 +29,13 @@ class MetrolistChatRepository {
         .callTimeout(15, TimeUnit.SECONDS)
         .build()
 
+    private val uploadClient = client.newBuilder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .callTimeout(180, TimeUnit.SECONDS)
+        .build()
+
     private data class CacheEntry<T>(
         val value: T,
         val expiresAtNanos: Long,
@@ -120,7 +127,8 @@ class MetrolistChatRepository {
                     body = row.optString("body")
                         .takeUnless { it.isBlank() || it.equals("null", ignoreCase = true) },
                     createdAt = row.optString("created_at"),
-                    editedAt = row.optString("edited_at").takeIf(String::isNotBlank),
+                    editedAt = row.optString("edited_at")
+                        .takeUnless { it.isBlank() || it.equals("null", ignoreCase = true) },
                     senderName = names[senderId] ?: "Guest",
                     storagePath = row.optString("storage_path").takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) },
                     mediaType = row.optJSONObject("media_metadata")?.optString("mime_type")?.takeIf(String::isNotBlank),
@@ -251,7 +259,7 @@ class MetrolistChatRepository {
             .post(file.asRequestBody(mimeType.toMediaType()))
             .build()
 
-        client.newCall(upload).execute().use { response ->
+        uploadClient.newCall(upload).execute().use { response ->
             if (!response.isSuccessful) {
                 val detail = response.body?.string().orEmpty()
                 throw IllegalStateException(
@@ -272,7 +280,11 @@ class MetrolistChatRepository {
             .put("media_metadata", JSONObject().put("mime_type", mimeType).put("size_bytes", size)))
         try {
             request(session, "/rest/v1/lt_messages", "POST", row.toString(), prefer = "return=minimal")
-        } catch (error: Throwable) {
+        } catch (error: ChatHttpException) {
+            if (error.statusCode !in 400..499 ||
+                error.statusCode in setOf(408, 409, 429)
+            ) throw error
+
             val delete = Request.Builder().url("$SUPABASE_URL/storage/v1/object/lt-room-media/$encodedPath")
                 .header("apikey", SUPABASE_PUBLISHABLE_KEY)
                 .header("Authorization", "Bearer ${session.accessToken}").delete().build()
@@ -328,13 +340,16 @@ class MetrolistChatRepository {
     ) {
         require(body.isNotBlank() && body.length <= 5000) { "Messages must contain 1–5000 characters." }
         val id = URLEncoder.encode(messageId, Charsets.UTF_8.name())
-        request(
+        val result = request(
             session,
-            "/rest/v1/lt_messages?id=eq.$id",
+            "/rest/v1/lt_messages?id=eq.$id&select=id",
             "PATCH",
             JSONObject().put("body", body).toString(),
-            prefer = "return=minimal",
+            prefer = "return=representation",
         )
+        check(JSONArray(result).length() == 1) {
+            "Message could not be edited."
+        }
     }
 
     fun deleteMessage(
@@ -342,12 +357,18 @@ class MetrolistChatRepository {
         messageId: String,
     ) {
         val id = URLEncoder.encode(messageId, Charsets.UTF_8.name())
-        request(
+        val result = request(
             session,
-            "/rest/v1/lt_messages?id=eq.$id",
+            "/rest/v1/lt_messages?id=eq.$id&select=id",
             "DELETE",
-            prefer = "return=minimal",
+            prefer = "return=representation",
         )
+        check(JSONArray(result).length() == 1) {
+            "Message could not be deleted."
+        }
+        synchronized(cacheLock) {
+            signedUrlCache.clear()
+        }
     }
 
     private fun request(
@@ -381,13 +402,19 @@ class MetrolistChatRepository {
                         JSONObject(text).optString("details")
                     }
                 }.getOrNull().orEmpty()
-                throw IllegalStateException(
+                throw ChatHttpException(
+                    response.code,
                     detail.ifBlank { "Chat request failed (${response.code})." },
                 )
             }
             return text
         }
     }
+
+    private class ChatHttpException(
+        val statusCode: Int,
+        message: String,
+    ) : IllegalStateException(message)
 
     private companion object {
         const val SUPABASE_URL = "https://lvcmtmuzavizbfimuthy.supabase.co"
