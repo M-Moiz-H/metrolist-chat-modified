@@ -900,7 +900,7 @@ internal fun MetrolistChatOverlay(
             ) {
                 Column(
                     modifier = Modifier.fillMaxSize().imePadding().padding(horizontal = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
@@ -1047,24 +1047,34 @@ internal fun MetrolistChatOverlay(
                                         }?.removePrefix("giphy:")
                                         var externalGiphyUrl by remember(message.id, giphyApiKey) { mutableStateOf<String?>(null) }
                                         var giphyResolveError by remember(message.id, giphyApiKey) { mutableStateOf(false) }
-                                        LaunchedEffect(giphyId, giphyApiKey) {
+                                        var giphyRetry by remember(message.id) { mutableStateOf(0) }
+
+                                        LaunchedEffect(giphyId, giphyApiKey, giphyRetry) {
                                             giphyResolveError = false
                                             externalGiphyUrl = if (giphyId != null && giphyApiKey.isNotBlank()) {
-                                                runCatching {
-                                                    withContext(Dispatchers.IO) { giphyRepository.getMediaUrl(giphyApiKey, giphyId, message.type == "sticker") }
-                                                }.onFailure { giphyResolveError = true }.getOrNull()
+                                                try {
+                                                    withContext(Dispatchers.IO) {
+                                                        giphyRepository.getMediaUrl(giphyApiKey, giphyId, message.type == "sticker")
+                                                    }
+                                                } catch (e: CancellationException) {
+                                                    throw e
+                                                } catch (e: Exception) {
+                                                    giphyResolveError = true
+                                                    null
+                                                }
                                             } else null
                                         }
                                         if (giphyId != null) {
                                             if (externalGiphyUrl != null) {
                                                 AsyncImage(
-                                                    model = remember(context, externalGiphyUrl) {
+                                                    model = remember(context, externalGiphyUrl, giphyRetry) {
                                                         ImageRequest.Builder(context)
                                                             .data(externalGiphyUrl)
                                                             .build()
                                                     },
                                                     imageLoader = giphyImageLoader,
                                                     contentDescription = "GIPHY ${message.type}",
+                                                    onError = { giphyResolveError = true },
                                                     contentScale = ContentScale.Fit,
                                                     modifier = Modifier
                                                         .fillMaxWidth()
@@ -1083,6 +1093,11 @@ internal fun MetrolistChatOverlay(
                                                 })
                                                 if (giphyApiKey.isBlank()) TextButton(onClick = { showGiphySearch = true }) { Text("Set GIPHY key") }
                                             }
+                                            if (giphyResolveError) {
+                                                TextButton(onClick = { giphyRetry++ }) {
+                                                    Text("Retry ${message.type}")
+                                                }
+                                            }
                                             Text("Powered By GIPHY", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         } else {
                                             Text(message.body ?: when (message.type) {
@@ -1094,13 +1109,36 @@ internal fun MetrolistChatOverlay(
                                         }
                                         if (message.storagePath != null) {
                                             var mediaUrl by remember(message.storagePath) { mutableStateOf<String?>(null) }
-                                            LaunchedEffect(message.storagePath, activeSession.accessToken) {
-                                                mediaUrl = runCatching {
-                                                    withContext(Dispatchers.IO) {
+                                            var mediaRetry by remember(message.storagePath) { mutableStateOf(0) }
+                                            var mediaFailed by remember(message.storagePath) { mutableStateOf(false) }
+
+                                            LaunchedEffect(message.storagePath, activeSession.accessToken, mediaRetry) {
+                                                mediaFailed = false
+                                                try {
+                                                    mediaUrl = withContext(Dispatchers.IO) {
                                                         val fresh = chatAuth.refreshGuestSession(activeSession)
                                                         repository.createSignedMediaUrl(fresh, message.storagePath)
                                                     }
-                                                }.getOrNull()
+                                                } catch (e: CancellationException) {
+                                                    throw e
+                                                } catch (e: Exception) {
+                                                    mediaUrl = null
+                                                    mediaFailed = true
+                                                }
+                                            }
+
+                                            if (mediaFailed) {
+                                                TextButton(onClick = {
+                                                    mediaUrl = null
+                                                    mediaRetry++
+                                                }) {
+                                                    Text("Retry attachment")
+                                                }
+                                            } else if (mediaUrl == null) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(18.dp),
+                                                    strokeWidth = 2.dp,
+                                                )
                                             }
                                             when {
                                                 message.type == "voice" -> {
@@ -1173,7 +1211,12 @@ internal fun MetrolistChatOverlay(
                                                 }
                                                 message.type in setOf("image", "gif", "sticker") && mediaUrl != null ->
                                                     AsyncImage(
-                                                        model = mediaUrl,
+                                                        model = remember(mediaUrl, mediaRetry) {
+                                                            ImageRequest.Builder(context)
+                                                                .data(mediaUrl)
+                                                                .build()
+                                                        },
+                                                        onError = { mediaFailed = true },
                                                         contentDescription = "Chat ${message.type} attachment",
                                                         contentScale = ContentScale.Fit,
                                                         modifier = Modifier
@@ -1301,30 +1344,14 @@ internal fun MetrolistChatOverlay(
                                         enabled = !loading && !recording,
                                         onClick = { showAttachments = false; videoPicker.launch("video/*") },
                                     ) { Text("Video") }
-                                    TextButton(
-                                        enabled = !loading && !recording,
-                                        onClick = {
-                                            showAttachments = false
-                                            giphyStickersMode = false
-                                            giphyResults = emptyList()
-                                            showGiphySearch = true
-                                        },
-                                    ) { Text("GIF") }
+
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth()
                                         .horizontalScroll(rememberScrollState()),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    TextButton(
-                                        enabled = !loading && !recording,
-                                        onClick = {
-                                            showAttachments = false
-                                            giphyStickersMode = true
-                                            giphyResults = emptyList()
-                                            showGiphySearch = true
-                                        },
-                                    ) { Text("Online stickers") }
+
                                     TextButton(
                                         enabled = !loading && !groupVoiceActive && !callJoining,
                                         onClick = {
@@ -1354,7 +1381,7 @@ internal fun MetrolistChatOverlay(
                         }
                         IconButton(
                             modifier = Modifier.semantics {
-                                contentDescription = "Open stickers"
+                                contentDescription = "Open emoji panel"
                             },
                             enabled = !loading && !recording,
                             onClick = { showStickers = !showStickers; showAttachments = false },
@@ -1671,7 +1698,11 @@ internal fun MetrolistChatOverlay(
                         }
                         IconButton(
                             modifier = Modifier.semantics {
-                                contentDescription = "Send message"
+                                contentDescription = when {
+                                    recording || recordingReady -> "Send voice note"
+                                    draft.isBlank() -> "Record voice note"
+                                    else -> "Send message"
+                                }
                             },
                             enabled = !loading && (
                                 draft.isNotBlank() && !recording ||
