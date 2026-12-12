@@ -321,10 +321,22 @@ class MetrolistChatRepository {
             JSONObject().put("expiresIn", 3600).toString(),
         )
         val signed = JSONObject(response).getString("signedURL")
-        val url = if (signed.startsWith("http")) {
-            signed
-        } else {
-            "$SUPABASE_URL${if (signed.startsWith("/")) signed else "/$signed"}"
+        val relative = signed.trimStart('/')
+        val url = when {
+            signed.startsWith("https://") -> signed
+            relative.startsWith("storage/v1/object/sign/") ->
+                "$SUPABASE_URL/$relative"
+            relative.startsWith("object/sign/") ->
+                "$SUPABASE_URL/storage/v1/$relative"
+            else -> error("Invalid attachment download URL.")
+        }
+        val parsed = java.net.URI(url)
+        require(
+            parsed.scheme == "https" &&
+            parsed.host == java.net.URI(SUPABASE_URL).host &&
+            parsed.rawPath.startsWith("/storage/v1/object/sign/")
+        ) {
+            "Invalid attachment download URL."
         }
 
         // Keep a 10-minute safety margin before the server-issued URL expires.
