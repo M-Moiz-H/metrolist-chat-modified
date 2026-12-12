@@ -211,6 +211,39 @@ class MetrolistChatRepository {
     }
 
 
+    fun fetchMessageHistory(
+        session: MetrolistChatAuth.GuestSession,
+        roomId: String,
+        requestedCount: Int,
+    ): List<MetrolistChatMessage> {
+        val target = requestedCount.coerceIn(100, 500)
+        val collected = mutableListOf<MetrolistChatMessage>()
+        var before: MetrolistChatMessage? = null
+
+        while (collected.size < target) {
+            val pageSize = minOf(100, target - collected.size)
+            val page = fetchMessages(
+                session = session,
+                roomId = roomId,
+                before = before,
+                limit = pageSize,
+            )
+
+            if (page.isEmpty()) break
+
+            collected.addAll(0, page)
+
+            val nextCursor = page.first()
+            if (nextCursor.id == before?.id) break
+
+            before = nextCursor
+
+            if (page.size < pageSize) break
+        }
+
+        return collected.distinctBy { it.id }
+    }
+
     fun fetchProfileNames(
         session: MetrolistChatAuth.GuestSession,
         ids: List<String>,
