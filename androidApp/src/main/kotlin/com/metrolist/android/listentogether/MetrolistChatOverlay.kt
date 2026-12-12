@@ -1,5 +1,8 @@
 package com.metrolist.android.listentogether
 
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.ui.platform.LocalConfiguration
@@ -252,6 +255,9 @@ internal fun MetrolistChatOverlay(
             }
         }
     }
+    var voicePositionMs by remember(roomId) { mutableStateOf(0) }
+    var voiceDurationMs by remember(roomId) { mutableStateOf(0) }
+
     var voiceNotePlayer by remember(roomId) {
         mutableStateOf<MediaPlayer?>(null)
     }
@@ -267,6 +273,8 @@ internal fun MetrolistChatOverlay(
         voiceNotePlayer = null
         voiceNoteId = null
         voiceNotePlaying = false
+        voicePositionMs = 0
+        voiceDurationMs = 0
         runCatching { previous?.release() }
     }
 
@@ -1183,6 +1191,8 @@ internal fun MetrolistChatOverlay(
                                                                         if (voiceNotePlayer === prepared) {
                                                                             try {
                                                                                 prepared.start()
+                                                                                voiceDurationMs = prepared.duration.coerceAtLeast(0)
+                                                                                voicePositionMs = 0
                                                                                 voiceNotePlaying = true
                                                                             } catch (e: Exception) {
                                                                                 stopVoiceNotePlayback()
@@ -1201,7 +1211,7 @@ internal fun MetrolistChatOverlay(
                                                         Text(
                                                             when {
                                                                 groupVoiceActive || callJoining -> "Available after call"
-                                                                selected && voiceNotePlaying -> "■ Stop voice note"
+                                                                selected && voiceNotePlaying -> "■ ${chatVoiceTime(voicePositionMs)} / ${chatVoiceTime(voiceDurationMs)}"
                                                                 selected -> "Cancel loading"
                                                                 mediaUrl == null -> "Preparing voice note…"
                                                                 else -> "▶ Play voice note"
@@ -1871,10 +1881,48 @@ internal fun MetrolistChatOverlay(
         }
     }
 
+    LaunchedEffect(voiceNotePlayer, voiceNotePlaying) {
+        val player = voiceNotePlayer
+        if (player != null && voiceNotePlaying) {
+            while (voiceNotePlayer === player && voiceNotePlaying) {
+                voicePositionMs = runCatching {
+                    player.currentPosition
+                }.getOrDefault(0).coerceAtLeast(0)
+                delay(250L)
+            }
+        }
+    }
+
     if (showGiphySearch) {
+        LaunchedEffect(giphyApiKey, giphyQuery, giphyStickersMode) {
+            giphyResults = emptyList()
+            giphyError = null
+            if (giphyApiKey.isNotBlank() && giphyQuery.isNotBlank()) {
+                giphyLoading = true
+                try {
+                    delay(350L)
+                    giphyResults = withContext(Dispatchers.IO) {
+                        giphyRepository.search(
+                            giphyApiKey,
+                            giphyQuery.trim(),
+                            giphyStickersMode,
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    giphyError = "Search failed. Change the query to retry."
+                } finally {
+                    giphyLoading = false
+                }
+            } else {
+                giphyLoading = false
+            }
+        }
+
         AlertDialog(
             onDismissRequest = { showGiphySearch = false },
-            title = { Text(if (giphyStickersMode) "Search stickers" else "Search GIFs") },
+            title = { Text(if (giphyStickersMode) "Online stickers" else "GIF library") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (giphyApiKey.isBlank()) {
@@ -1895,31 +1943,53 @@ internal fun MetrolistChatOverlay(
                         }) { Text("Save API key") }
                     } else {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(enabled = !giphyLoading && !loading, onClick = { giphyStickersMode = false; giphyResults = emptyList() }) { Text("GIFs") }
-                            OutlinedButton(enabled = !giphyLoading && !loading, onClick = { giphyStickersMode = true; giphyResults = emptyList() }) { Text("Stickers") }
+                            TextButton(enabled = !loading, onClick = {
+                                giphyResults = emptyList()
+                                giphyStickersMode = false
+                                giphyQuery = "reaction"
+                            }) {
+                                Text(
+                                    if (!giphyStickersMode) "● GIFs" else "GIFs",
+                                    color = if (!giphyStickersMode)
+                                        MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            TextButton(enabled = !loading, onClick = {
+                                giphyResults = emptyList()
+                                giphyStickersMode = true
+                                giphyQuery = "cute"
+                            }) {
+                                Text(
+                                    if (giphyStickersMode) "● Stickers" else "Stickers",
+                                    color = if (giphyStickersMode)
+                                        MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                         OutlinedTextField(
                             value = giphyQuery,
                             onValueChange = { giphyQuery = it.take(50) },
-                            enabled = !giphyLoading && !loading,
+                            enabled = !loading,
                             modifier = Modifier.fillMaxWidth(),
                             label = { Text("Search") },
                             singleLine = true,
                         )
-                        TextButton(enabled = !giphyLoading && giphyQuery.isNotBlank(), onClick = {
-                            scope.launch {
-                                giphyLoading = true
-                                giphyError = null
-                                runCatching { withContext(Dispatchers.IO) { giphyRepository.search(giphyApiKey, giphyQuery.trim(), giphyStickersMode) } }
-                                    .onSuccess { giphyResults = it }
-                                    .onFailure { giphyError = it.message ?: "GIPHY search failed." }
-                                giphyLoading = false
-                            }
-                        }) { Text(if (giphyLoading) "Searching…" else "Search") }
+                        if (giphyLoading) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        } else if (giphyResults.isEmpty() && giphyError == null) {
+                            Text("No results", style = MaterialTheme.typography.bodySmall)
+                        }
                         giphyError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                        LazyColumn(modifier = Modifier.height(260.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(2),
+                            modifier = Modifier.height(300.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             items(giphyResults, key = { it.id }) { item ->
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     AsyncImage(
                                         model = remember(context, item.previewUrl) {
                                             ImageRequest.Builder(context)
@@ -1928,18 +1998,20 @@ internal fun MetrolistChatOverlay(
                                         },
                                         imageLoader = giphyImageLoader,
                                         contentDescription = item.title,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.size(88.dp),
+                                        contentScale = if (giphyStickersMode)
+                                            ContentScale.Fit else ContentScale.Crop,
+                                        modifier = Modifier.fillMaxWidth().height(100.dp),
                                     )
-                                    TextButton(enabled = !loading, onClick = {
+                                    TextButton(enabled = !loading && !giphyLoading, onClick = {
                                         val current = activeSession
                                         val room = activeRoomId
+                                        val sendSticker = giphyStickersMode
                                         if (current != null && room != null) scope.launch {
                                             loading = true
                                             runCatching {
                                                 withContext(Dispatchers.IO) {
                                                     val fresh = chatAuth.refreshGuestSession(current)
-                                                    repository.sendExternalGif(fresh, room, item.id, giphyStickersMode)
+                                                    repository.sendExternalGif(fresh, room, item.id, sendSticker)
                                                 }
                                             }.onSuccess {
                                                 refreshRequests.trySend(Unit)
@@ -2176,4 +2248,10 @@ private fun ChatVideoViewer(
             }
         }
     }
+}
+
+
+private fun chatVoiceTime(milliseconds: Int): String {
+    val seconds = milliseconds.coerceAtLeast(0) / 1000
+    return "${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
 }
