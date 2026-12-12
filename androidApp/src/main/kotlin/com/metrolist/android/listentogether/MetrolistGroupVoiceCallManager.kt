@@ -8,6 +8,8 @@ import io.livekit.android.events.collect
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -31,10 +33,7 @@ class MetrolistGroupVoiceCallManager(
 ) : Closeable {
     private val appContext = context.applicationContext
     private val client = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
-    private val roomDelegate = lazy {
-        LiveKit.create(appContext)
-    }
-    private val room: Room by roomDelegate
+    private var activeRoom: Room? = null
     private val eventScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var eventJob: Job? = null
     private val lifecycleMutex = Mutex()
@@ -44,83 +43,166 @@ class MetrolistGroupVoiceCallManager(
 
     fun isMuted(): Boolean = microphoneMuted
 
-    suspend fun join() {
+    private fun disposeRoom() {
+        val previous = activeRoom
+        activeRoom = null
+        joined = false
+        microphoneMuted = false
+
+        eventJob?.cancel()
+        eventJob = null
+
+        if (previous != null) {
+            runCatching { previous.disconnect() }
+            runCatching { previous.release() }
+        }
+    }
+
+    suspend fun join() = withContext(Dispatchers.Main.immediate) {
         lifecycleMutex.withLock {
             check(!closed) { "Voice call was closed." }
             if (joined) return@withLock
+
+            disposeRoom()
             onState("Preparing group voice call…")
+
             try {
-                if (eventJob == null) {
-                    eventJob = eventScope.launch {
-                        room.events.collect { event ->
-                            when (event) {
-                                is RoomEvent.ParticipantConnected -> onState("Group voice connected · ${room.remoteParticipants.size + 1} participants")
-                                is RoomEvent.ParticipantDisconnected -> onState("Group voice connected · ${room.remoteParticipants.size + 1} participants")
-                                is RoomEvent.Disconnected -> {
-                                    joined = false
-                                    microphoneMuted = false
-                                    onState("Group voice call ended")
+                val credentials = withContext(Dispatchers.IO) {
+                    fetchCredentials()
+                }
+
+                check(!closed) { "Voice call was closed." }
+
+                val room = LiveKit.create(appContext)
+                activeRoom = room
+
+                eventJob = eventScope.launch {
+                    room.events.collect { event ->
+                        if (activeRoom !== room || closed) {
+                            return@collect
+                        }
+
+                        when (event) {
+                            is RoomEvent.ParticipantConnected,
+                            is RoomEvent.ParticipantDisconnected -> {
+                                if (joined) {
+                                    onState(
+                                        "Group voice connected · " +
+                                            "${room.remoteParticipants.size + 1} participants"
+                                    )
                                 }
-                                is RoomEvent.Reconnecting -> onState("Group voice reconnecting…")
-                                is RoomEvent.Reconnected -> onState(
-                                    if (microphoneMuted) "Group voice connected · muted"
-                                    else "Group voice connected · microphone on",
-                                )
-                                is RoomEvent.FailedToConnect -> onState("Couldn't join group voice: ${event.error.message ?: "connection failed"}")
-                                else -> Unit
                             }
+
+                            is RoomEvent.Disconnected -> {
+                                joined = false
+                                microphoneMuted = false
+                                onState("Group voice call ended")
+                            }
+
+                            is RoomEvent.Reconnecting -> {
+                                if (joined) {
+                                    onState("Group voice reconnecting…")
+                                }
+                            }
+
+                            is RoomEvent.Reconnected -> {
+                                if (joined) {
+                                    onState(
+                                        if (microphoneMuted)
+                                            "Group voice connected · muted"
+                                        else
+                                            "Group voice connected · microphone on"
+                                    )
+                                }
+                            }
+
+                            is RoomEvent.FailedToConnect -> {
+                                onState("Couldn't join group voice: connection failed")
+                            }
+
+                            else -> Unit
                         }
                     }
                 }
-                check(!closed) { "Voice call was closed." }
-                val credentials = withContext(Dispatchers.IO) { fetchCredentials() }
-                check(!closed) { "Voice call was closed." }
+
                 room.connect(credentials.first, credentials.second)
-                check(!closed) { "Voice call was closed." }
+
+                check(!closed && activeRoom === room) {
+                    "Voice call was closed."
+                }
+
                 check(room.localParticipant.setMicrophoneEnabled(true)) {
                     "Microphone couldn't be published."
                 }
+
+                check(!closed && activeRoom === room) {
+                    "Voice call was closed."
+                }
+
                 microphoneMuted = false
                 joined = true
-                onState("Group voice connected · ${room.remoteParticipants.size + 1} participants")
+
+                onState(
+                    "Group voice connected · " +
+                        "${room.remoteParticipants.size + 1} participants"
+                )
             } catch (error: Throwable) {
-                joined = false
-                microphoneMuted = false
-                if (roomDelegate.isInitialized()) {
-                    runCatching { room.disconnect() }
+                withContext(NonCancellable) {
+                    disposeRoom()
                 }
-                if (!closed) {
-                    onState("Couldn't join group voice: ${error.message ?: "connection failed"}")
+
+                if (!closed && error !is CancellationException) {
+                    onState("Couldn't join group voice: connection failed")
                 }
+
                 throw error
             }
         }
     }
 
-    suspend fun leave() {
+    suspend fun leave() = withContext(Dispatchers.Main.immediate) {
         lifecycleMutex.withLock {
-            if (!joined) return@withLock
-            joined = false
-            runCatching { room.localParticipant.setMicrophoneEnabled(false) }
-            runCatching { room.disconnect() }
-            microphoneMuted = false
-            onState("Group voice call ended")
+            withContext(NonCancellable) {
+                val room = activeRoom
+                if (room != null) {
+                    runCatching {
+                        room.localParticipant.setMicrophoneEnabled(false)
+                    }
+                }
+                disposeRoom()
+            }
+
+            if (!closed) {
+                onState("Group voice call ended")
+            }
         }
     }
 
-    suspend fun setMuted(muted: Boolean) {
-        lifecycleMutex.withLock {
-            check(!closed && joined) { "Voice call is not connected." }
-            check(room.localParticipant.setMicrophoneEnabled(!muted)) {
-                "Couldn't change microphone state."
+    suspend fun setMuted(muted: Boolean) =
+        withContext(Dispatchers.Main.immediate) {
+            lifecycleMutex.withLock {
+                check(!closed && joined) {
+                    "Voice call is not connected."
+                }
+
+                val room = checkNotNull(activeRoom)
+
+                check(room.localParticipant.setMicrophoneEnabled(!muted)) {
+                    "Couldn't change microphone state."
+                }
+
+                check(joined && !closed && activeRoom === room) {
+                    "Voice call is no longer connected."
+                }
+
+                microphoneMuted = muted
+
+                onState(
+                    if (muted) "Group voice connected · muted"
+                    else "Group voice connected · microphone on"
+                )
             }
-            microphoneMuted = muted
-            onState(
-                if (muted) "Group voice connected · muted"
-                else "Group voice connected · microphone on",
-            )
         }
-    }
 
     private fun fetchCredentials(): Pair<String, String> {
         val freshSession = refreshSession()
@@ -145,22 +227,22 @@ class MetrolistGroupVoiceCallManager(
     override fun close() {
         if (closed) return
         closed = true
-        eventJob?.cancel()
+
+        client.dispatcher.cancelAll()
+
         eventScope.launch {
-            lifecycleMutex.withLock {
-                if (joined) {
-                    joined = false
-                    runCatching { room.disconnect() }
+            try {
+                lifecycleMutex.withLock {
+                    withContext(NonCancellable) {
+                        disposeRoom()
+                        client.dispatcher.cancelAll()
+                        client.connectionPool.evictAll()
+                        client.dispatcher.executorService.shutdown()
+                    }
                 }
-                microphoneMuted = false
-                if (roomDelegate.isInitialized()) {
-                    runCatching { room.release() }
-                }
-                client.dispatcher.cancelAll()
-                client.connectionPool.evictAll()
-                client.dispatcher.executorService.shutdown()
+            } finally {
+                eventScope.cancel()
             }
-            eventScope.cancel()
         }
     }
 
