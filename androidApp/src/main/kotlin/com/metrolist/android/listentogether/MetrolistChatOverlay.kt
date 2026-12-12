@@ -1515,7 +1515,8 @@ internal fun MetrolistChatOverlay(
                                 contentDescription = "Open emoji, GIF and sticker panel"
                             },
                             enabled = !loading && !recording,
-                            onClick = { showStickers = !showStickers; showAttachments = false },
+                            onClick = { showStickers = !(showStickers || showGiphySearch)
+                                    showGiphySearch = false; showAttachments = false },
                         ) {
                             ChatComposerIcon("sticker")
                         }
@@ -1583,60 +1584,225 @@ internal fun MetrolistChatOverlay(
                             }
                         }
                     }
-                    if (showStickers && !recording) {
-                        Row(
+                    if ((showStickers || showGiphySearch) && !recording) {
+                        Surface(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceEvenly,
-                            verticalAlignment = Alignment.CenterVertically,
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         ) {
-                            Text(
-                                "Emoji",
-                                color = MaterialTheme.colorScheme.primary,
-                                style = MaterialTheme.typography.labelLarge,
-                            )
-                            TextButton(
-                                enabled = !loading,
-                                onClick = {
-                                    showStickers = false
-                                    giphyStickersMode = false
-                                    giphyQuery = "reaction"
-                                    giphyResults = emptyList()
-                                    showGiphySearch = true
-                                },
-                            ) { Text("GIFs") }
-                            TextButton(
-                                enabled = !loading,
-                                onClick = {
-                                    showStickers = false
-                                    giphyStickersMode = true
-                                    giphyQuery = "cute"
-                                    giphyResults = emptyList()
-                                    showGiphySearch = true
-                                },
-                            ) { Text("Stickers") }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            listOf("😎", "😂", "❤️", "🔥", "🎧", "🌙", "✨", "🥹", "🫶", "💜", "💫", "🪩", "🎶", "🦋", "🌸", "☁️", "🖤", "💀", "😭", "🤍", "⚡", "🌈", "🫠", "👀").forEach { sticker ->
-                                TextButton(enabled = !loading, onClick = {
-                                    val current = activeSession
-                                    val room = activeRoomId
-                                    val replyId = replyingTo?.id
-                                    if (current != null && room != null) scope.launch {
-                                        loading = true
-                                        runCatching { withContext(Dispatchers.IO) { repository.sendText(chatAuth.refreshGuestSession(current), room, sticker, replyId) } }
-                                            .onFailure { error = it.message ?: "Sticker failed to send." }
-                                            .onSuccess {
-                                                replyingTo = null
-                                                refreshRequests.trySend(Unit)
-                                                error = null
-                                            }
-                                        loading = false
+                            Column(
+                                modifier = Modifier.padding(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    TextButton(
+                                        enabled = !loading,
+                                        onClick = {
+                                            showGiphySearch = false
+                                            showStickers = true
+                                        },
+                                    ) {
+                                        Text(
+                                            "Emoji",
+                                            color = if (!showGiphySearch)
+                                                MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     }
-                                    showStickers = false
-                                }) { Text(sticker, style = MaterialTheme.typography.titleLarge) }
+                                    TextButton(
+                                        enabled = !loading,
+                                        onClick = {
+                                            showStickers = true
+                                            showGiphySearch = true
+                                            giphyStickersMode = false
+                                            giphyQuery = "reaction"
+                                            giphyResults = emptyList()
+                                        },
+                                    ) {
+                                        Text(
+                                            "GIFs",
+                                            color = if (showGiphySearch && !giphyStickersMode)
+                                                MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    TextButton(
+                                        enabled = !loading,
+                                        onClick = {
+                                            showStickers = true
+                                            showGiphySearch = true
+                                            giphyStickersMode = true
+                                            giphyQuery = "cute"
+                                            giphyResults = emptyList()
+                                        },
+                                    ) {
+                                        Text(
+                                            "Stickers",
+                                            color = if (showGiphySearch && giphyStickersMode)
+                                                MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            showStickers = false
+                                            showGiphySearch = false
+                                        },
+                                    ) { Text("×") }
+                                }
+
+                                if (showGiphySearch) {
+                                    var searchRetry by remember { mutableStateOf(0) }
+
+                                    LaunchedEffect(giphyApiKey, giphyQuery, giphyStickersMode, searchRetry) {
+                                        giphyResults = emptyList()
+                                        giphyError = null
+                                        if (giphyApiKey.isNotBlank() && giphyQuery.isNotBlank()) {
+                                            giphyLoading = true
+                                            try {
+                                                delay(350L)
+                                                giphyResults = withContext(Dispatchers.IO) {
+                                                    giphyRepository.search(
+                                                        giphyApiKey,
+                                                        giphyQuery.trim(),
+                                                        giphyStickersMode,
+                                                    )
+                                                }
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (e: Exception) {
+                                                giphyError = "Search failed. Please retry."
+                                            } finally {
+                                                giphyLoading = false
+                                            }
+                                        } else {
+                                            giphyLoading = false
+                                        }
+                                    }
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (giphyApiKey.isBlank()) {
+                                            Text("Add your GIPHY API key to enable online GIF and sticker search.")
+                                            TextButton(onClick = {
+                                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://developers.giphy.com/dashboard/"))) }
+                                            }) { Text("Get a GIPHY API key") }
+                                            OutlinedTextField(
+                                                value = giphyApiKey,
+                                                onValueChange = { giphyApiKey = it },
+                                                modifier = Modifier.fillMaxWidth(),
+                                                label = { Text("GIPHY API key") },
+                                                singleLine = true,
+                                            )
+                                            TextButton(onClick = {
+                                                giphyPreferences.edit().putString("api_key", giphyApiKey.trim()).apply()
+                                                giphyError = "API key saved. Search for a GIF or sticker."
+                                            }) { Text("Save API key") }
+                                        } else {
+                                            OutlinedTextField(
+                                                value = giphyQuery,
+                                                onValueChange = { giphyQuery = it.take(50) },
+                                                enabled = !loading,
+                                                modifier = Modifier.fillMaxWidth(),
+                                                label = { Text(if (giphyStickersMode) "Search stickers" else "Search GIFs") },
+                                                singleLine = true,
+                                            )
+                                            if (giphyLoading) {
+                                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                            } else if (giphyResults.isEmpty() && giphyError == null) {
+                                                Text("No results", style = MaterialTheme.typography.bodySmall)
+                                            }
+                                            giphyError?.let {
+                                                Text(
+                                                    it,
+                                                    color = MaterialTheme.colorScheme.error,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                )
+                                                TextButton(
+                                                    enabled = !giphyLoading && !loading,
+                                                    onClick = { searchRetry++ },
+                                                ) { Text("Retry search") }
+                                            }
+                                            LazyVerticalGrid(
+                                                columns = GridCells.Fixed(3),
+                                                modifier = Modifier.fillMaxWidth().height(160.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                items(giphyResults, key = { it.id }) { item ->
+                                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                        AsyncImage(
+                                                            model = remember(context, item.previewUrl) {
+                                                                ImageRequest.Builder(context)
+                                                                    .data(item.previewUrl)
+                                                                    .build()
+                                                            },
+                                                            imageLoader = giphyImageLoader,
+                                                            contentDescription = item.title,
+                                                            contentScale = if (giphyStickersMode)
+                                                                ContentScale.Fit else ContentScale.Crop,
+                                                            modifier = Modifier.fillMaxWidth().height(72.dp),
+                                                        )
+                                                        TextButton(enabled = !loading && !giphyLoading, onClick = {
+                                                            val current = activeSession
+                                                            val room = activeRoomId
+                                                            val sendSticker = giphyStickersMode
+                                                            val replyId = replyingTo?.id
+                                                            if (current != null && room != null) scope.launch {
+                                                                loading = true
+                                                                runCatching {
+                                                                    withContext(Dispatchers.IO) {
+                                                                        val fresh = chatAuth.refreshGuestSession(current)
+                                                                        repository.sendExternalGif(fresh, room, item.id, sendSticker, replyId)
+                                                                    }
+                                                                }.onSuccess {
+                                                                    refreshRequests.trySend(Unit)
+                                                                    giphyError = null
+                                                                    replyingTo = null
+                                                                }
+                                                                    .onFailure { giphyError = it.message ?: "Couldn't share this item." }
+                                                                loading = false
+                                                                if (giphyError == null) {
+                                                                    showGiphySearch = false
+                                                                    showStickers = false
+                                                                }
+                                                            }
+                                                        }) { Text("Send") }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Text("Powered By GIPHY", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                } else {
+                                    LazyVerticalGrid(
+                                        columns = GridCells.Fixed(6),
+                                        modifier = Modifier.fillMaxWidth().height(160.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        items(listOf("😎", "😂", "❤️", "🔥", "🎧", "🌙", "✨", "🥹", "🫶", "💜", "💫", "🪩", "🎶", "🦋", "🌸", "☁️", "🖤", "💀", "😭", "🤍", "⚡", "🌈", "🫠", "👀")) { sticker ->
+                                            TextButton(enabled = !loading, onClick = {
+                                                val current = activeSession
+                                                val room = activeRoomId
+                                                val replyId = replyingTo?.id
+                                                if (current != null && room != null) scope.launch {
+                                                    loading = true
+                                                    runCatching { withContext(Dispatchers.IO) { repository.sendText(chatAuth.refreshGuestSession(current), room, sticker, replyId) } }
+                                                        .onFailure { error = it.message ?: "Sticker failed to send." }
+                                                        .onSuccess {
+                                                            replyingTo = null
+                                                            refreshRequests.trySend(Unit)
+                                                            error = null
+                                                        }
+                                                    loading = false
+                                                }
+                                                showStickers = false
+                                            }) { Text(sticker, style = MaterialTheme.typography.titleLarge) }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2090,160 +2256,6 @@ internal fun MetrolistChatOverlay(
                 delay(250L)
             }
         }
-    }
-
-    if (showGiphySearch) {
-        var searchRetry by remember { mutableStateOf(0) }
-
-        LaunchedEffect(giphyApiKey, giphyQuery, giphyStickersMode, searchRetry) {
-            giphyResults = emptyList()
-            giphyError = null
-            if (giphyApiKey.isNotBlank() && giphyQuery.isNotBlank()) {
-                giphyLoading = true
-                try {
-                    delay(350L)
-                    giphyResults = withContext(Dispatchers.IO) {
-                        giphyRepository.search(
-                            giphyApiKey,
-                            giphyQuery.trim(),
-                            giphyStickersMode,
-                        )
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    giphyError = "Search failed. Please retry."
-                } finally {
-                    giphyLoading = false
-                }
-            } else {
-                giphyLoading = false
-            }
-        }
-
-        AlertDialog(
-            onDismissRequest = { showGiphySearch = false },
-            title = { Text(if (giphyStickersMode) "Online stickers" else "GIF library") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (giphyApiKey.isBlank()) {
-                        Text("Add your GIPHY API key to enable online GIF and sticker search.")
-                        TextButton(onClick = {
-                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://developers.giphy.com/dashboard/"))) }
-                        }) { Text("Get a GIPHY API key") }
-                        OutlinedTextField(
-                            value = giphyApiKey,
-                            onValueChange = { giphyApiKey = it },
-                            modifier = Modifier.fillMaxWidth(),
-                            label = { Text("GIPHY API key") },
-                            singleLine = true,
-                        )
-                        TextButton(onClick = {
-                            giphyPreferences.edit().putString("api_key", giphyApiKey.trim()).apply()
-                            giphyError = "API key saved. Search for a GIF or sticker."
-                        }) { Text("Save API key") }
-                    } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(enabled = !loading && giphyStickersMode, onClick = {
-                                giphyResults = emptyList()
-                                giphyStickersMode = false
-                                giphyQuery = "reaction"
-                            }) {
-                                Text(
-                                    if (!giphyStickersMode) "● GIFs" else "GIFs",
-                                    color = if (!giphyStickersMode)
-                                        MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            TextButton(enabled = !loading && !giphyStickersMode, onClick = {
-                                giphyResults = emptyList()
-                                giphyStickersMode = true
-                                giphyQuery = "cute"
-                            }) {
-                                Text(
-                                    if (giphyStickersMode) "● Stickers" else "Stickers",
-                                    color = if (giphyStickersMode)
-                                        MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                        OutlinedTextField(
-                            value = giphyQuery,
-                            onValueChange = { giphyQuery = it.take(50) },
-                            enabled = !loading,
-                            modifier = Modifier.fillMaxWidth(),
-                            label = { Text("Search") },
-                            singleLine = true,
-                        )
-                        if (giphyLoading) {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        } else if (giphyResults.isEmpty() && giphyError == null) {
-                            Text("No results", style = MaterialTheme.typography.bodySmall)
-                        }
-                        giphyError?.let {
-                            Text(
-                                it,
-                                color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                            TextButton(
-                                enabled = !giphyLoading && !loading,
-                                onClick = { searchRetry++ },
-                            ) { Text("Retry search") }
-                        }
-                        LazyVerticalGrid(
-                            columns = GridCells.Fixed(2),
-                            modifier = Modifier.height(300.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            items(giphyResults, key = { it.id }) { item ->
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    AsyncImage(
-                                        model = remember(context, item.previewUrl) {
-                                            ImageRequest.Builder(context)
-                                                .data(item.previewUrl)
-                                                .build()
-                                        },
-                                        imageLoader = giphyImageLoader,
-                                        contentDescription = item.title,
-                                        contentScale = if (giphyStickersMode)
-                                            ContentScale.Fit else ContentScale.Crop,
-                                        modifier = Modifier.fillMaxWidth().height(100.dp),
-                                    )
-                                    TextButton(enabled = !loading && !giphyLoading, onClick = {
-                                        val current = activeSession
-                                        val room = activeRoomId
-                                        val sendSticker = giphyStickersMode
-                                        val replyId = replyingTo?.id
-                                        if (current != null && room != null) scope.launch {
-                                            loading = true
-                                            runCatching {
-                                                withContext(Dispatchers.IO) {
-                                                    val fresh = chatAuth.refreshGuestSession(current)
-                                                    repository.sendExternalGif(fresh, room, item.id, sendSticker, replyId)
-                                                }
-                                            }.onSuccess {
-                                                refreshRequests.trySend(Unit)
-                                                giphyError = null
-                                                replyingTo = null
-                                            }
-                                                .onFailure { giphyError = it.message ?: "Couldn't share this item." }
-                                            loading = false
-                                            if (giphyError == null) showGiphySearch = false
-                                        }
-                                    }) { Text("Send") }
-                                }
-                            }
-                        }
-                    }
-                    Text("Powered By GIPHY", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            },
-            confirmButton = { TextButton(onClick = { showGiphySearch = false }) { Text("Close") } },
-        )
     }
 
 }
