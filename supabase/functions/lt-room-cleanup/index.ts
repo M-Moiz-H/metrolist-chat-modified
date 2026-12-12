@@ -7,6 +7,101 @@ const corsHeaders = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
+
+async function evictVoiceParticipant(
+  roomId: string,
+  identity: string,
+): Promise<boolean> {
+  const server = Deno.env.get("LIVEKIT_URL");
+  const apiKey = Deno.env.get("LIVEKIT_API_KEY");
+  const secret = Deno.env.get("LIVEKIT_API_SECRET");
+
+  if (!server || !apiKey || !secret) return false;
+
+  const room = `metrolist-${roomId}`;
+
+  function encode(bytes: Uint8Array): string {
+    let binary = "";
+    for (const byte of bytes) {
+      binary += String.fromCharCode(byte);
+    }
+    return btoa(binary)
+      .replace(/=/g, "")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_");
+  }
+
+  const encoder = new TextEncoder();
+  const now = Math.floor(Date.now() / 1000);
+
+  const header = encode(encoder.encode(JSON.stringify({
+    alg: "HS256",
+    typ: "JWT",
+  })));
+
+  const payload = encode(encoder.encode(JSON.stringify({
+    iss: apiKey,
+    nbf: now - 5,
+    exp: now + 60,
+    video: {
+      roomAdmin: true,
+      room,
+    },
+  })));
+
+  const unsigned = `${header}.${payload}`;
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(unsigned),
+  );
+
+  const token =
+    `${unsigned}.${encode(new Uint8Array(signature))}`;
+
+  const endpoint = new URL(server);
+  if (endpoint.protocol === "wss:") {
+    endpoint.protocol = "https:";
+  }
+
+  if (endpoint.protocol !== "https:") {
+    return false;
+  }
+
+  endpoint.pathname =
+    "/twirp/livekit.RoomService/RemoveParticipant";
+  endpoint.search = "";
+  endpoint.hash = "";
+
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ room, identity }),
+    signal: AbortSignal.timeout(5000),
+  });
+
+  if (response.ok) return true;
+
+  if (response.status === 404) {
+    const result = await response.json().catch(() => null);
+    return result?.code === "not_found";
+  }
+
+  return false;
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -143,17 +238,64 @@ Deno.serve(async (req: Request) => {
       }
     }
 
+    let voiceAttempts = 0;
+    let voiceFailures = 0;
+
+    const { data: evictions, error: evictionError } =
+      await admin.rpc("lt_get_voice_eviction_batch");
+
+    if (evictionError) {
+      console.error("Voice eviction queue unavailable");
+      voiceFailures += 1;
+    } else {
+      const deadline = Date.now() + 15000;
+
+      for (const item of evictions ?? []) {
+        if (Date.now() >= deadline) break;
+
+        let removed = false;
+
+        try {
+          removed = await evictVoiceParticipant(
+            item.room_id,
+            item.participant_identity,
+          );
+        } catch {
+          removed = false;
+        }
+
+        voiceAttempts += 1;
+        if (!removed) voiceFailures += 1;
+
+        const { error } = await admin.rpc(
+          "lt_record_voice_eviction_attempt",
+          {
+            p_room_id: item.room_id,
+            p_identity: item.participant_identity,
+            p_success: removed,
+          },
+        );
+
+        if (error) {
+          console.error("Voice eviction acknowledgement failed");
+          voiceFailures += 1;
+        }
+      }
+    }
+
     return new Response(JSON.stringify({
       success: true,
       recovered_orphans: recovered,
       completed_rooms: completedRooms,
       removed_files: removedFiles,
+      voice_eviction_attempts: voiceAttempts,
+      voice_eviction_failures: voiceFailures,
     }), {
       status: 200,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (error) {
-    console.error("listen-together-cleanup failed", error);
+    console.error("listen-together-cleanup failed");
     return new Response(JSON.stringify({
       error: "Cleanup failed; queued items remain for retry",
     }), {
@@ -166,7 +308,7 @@ Deno.serve(async (req: Request) => {
         p_lock_token: lockToken,
       });
       if (error) {
-        console.error("listen-together-cleanup lock release failed", error);
+        console.error("listen-together-cleanup lock release failed");
       }
     }
   }
