@@ -182,6 +182,54 @@ Deno.serve(async (req: Request) => {
     }
     lockAcquired = true;
 
+    // Process voice eviction before storage cleanup.
+    // Storage failures must not starve pending voice evictions.
+    let voiceAttempts = 0;
+    let voiceFailures = 0;
+
+    const { data: evictions, error: evictionError } =
+      await admin.rpc("lt_get_voice_eviction_batch");
+
+    if (evictionError) {
+      console.error("Voice eviction queue unavailable");
+      voiceFailures += 1;
+    } else {
+      const deadline = Date.now() + 15000;
+
+      for (const item of evictions ?? []) {
+        if (Date.now() >= deadline) break;
+
+        let removed = false;
+
+        try {
+          removed = await evictVoiceParticipant(
+            item.room_id,
+            item.participant_identity,
+          );
+        } catch {
+          removed = false;
+        }
+
+        voiceAttempts += 1;
+        if (!removed) voiceFailures += 1;
+
+        const { error } = await admin.rpc(
+          "lt_record_voice_eviction_attempt",
+          {
+            p_room_id: item.room_id,
+            p_identity: item.participant_identity,
+            p_success: removed,
+          },
+        );
+
+        if (error) {
+          console.error("Voice eviction acknowledgement failed");
+          voiceFailures += 1;
+        }
+      }
+    }
+
+
     const { data: recovered, error: recoveryError } = await admin.rpc("lt_recover_orphaned_media");
     if (recoveryError) throw recoveryError;
 
@@ -235,51 +283,6 @@ Deno.serve(async (req: Request) => {
           "lt_complete_media_cleanup", { p_id: id },
         );
         if (completeError) throw completeError;
-      }
-    }
-
-    let voiceAttempts = 0;
-    let voiceFailures = 0;
-
-    const { data: evictions, error: evictionError } =
-      await admin.rpc("lt_get_voice_eviction_batch");
-
-    if (evictionError) {
-      console.error("Voice eviction queue unavailable");
-      voiceFailures += 1;
-    } else {
-      const deadline = Date.now() + 15000;
-
-      for (const item of evictions ?? []) {
-        if (Date.now() >= deadline) break;
-
-        let removed = false;
-
-        try {
-          removed = await evictVoiceParticipant(
-            item.room_id,
-            item.participant_identity,
-          );
-        } catch {
-          removed = false;
-        }
-
-        voiceAttempts += 1;
-        if (!removed) voiceFailures += 1;
-
-        const { error } = await admin.rpc(
-          "lt_record_voice_eviction_attempt",
-          {
-            p_room_id: item.room_id,
-            p_identity: item.participant_identity,
-            p_success: removed,
-          },
-        );
-
-        if (error) {
-          console.error("Voice eviction acknowledgement failed");
-          voiceFailures += 1;
-        }
       }
     }
 
