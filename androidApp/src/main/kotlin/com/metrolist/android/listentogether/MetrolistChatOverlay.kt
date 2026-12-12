@@ -184,7 +184,12 @@ internal fun MetrolistChatOverlay(
         }
     }
     var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
-    var recordingFile by remember { mutableStateOf<File?>(null) }
+    var recordingFile by remember(roomId) {
+        mutableStateOf<File?>(null)
+    }
+    var recordingReady by remember(roomId) {
+        mutableStateOf(false)
+    }
     val callState by lifecycle.voiceState.collectAsState()
     var showStickers by remember(roomId) { mutableStateOf(false) }
     var showAttachments by remember(roomId) { mutableStateOf(false) }
@@ -307,13 +312,14 @@ internal fun MetrolistChatOverlay(
             onlineNames = emptyList()
             hasInitiallyScrolled = false
         }
-        if (!open && recording) {
+        if (!open && (recording || recordingReady)) {
             val activeRecorder = recorder
             recorder = null
             runCatching { activeRecorder?.stop() }
             runCatching { activeRecorder?.release() }
             recordingFile?.delete()
             recordingFile = null
+            recordingReady = false
             recording = false
         }
     }
@@ -402,7 +408,7 @@ internal fun MetrolistChatOverlay(
     }
 
     fun startVoiceRecording() {
-        if (!open || loading || recording || groupVoiceActive || callJoining ||
+        if (!open || loading || recording || recordingReady || groupVoiceActive || callJoining ||
             activeSession == null || activeRoomId == null
         ) return
 
@@ -437,13 +443,25 @@ internal fun MetrolistChatOverlay(
                 ) {
                     scope.launch {
                         if (recorder === source) {
-                            runCatching { source.stop() }
+                            val finalized =
+                                runCatching { source.stop() }.isSuccess
                             runCatching { source.release() }
                             recorder = null
-                            recordingFile?.delete()
-                            recordingFile = null
                             recording = false
-                            error = "Recording limit reached. Please record a shorter voice note."
+
+                            val saved = recordingFile
+                            recordingReady = finalized &&
+                                saved != null &&
+                                saved.exists() &&
+                                saved.length() in 1L..(50L * 1024 * 1024)
+
+                            if (recordingReady) {
+                                error = null
+                            } else {
+                                saved?.delete()
+                                recordingFile = null
+                                error = "Recording could not be finalized."
+                            }
                         }
                     }
                 }
@@ -470,16 +488,21 @@ internal fun MetrolistChatOverlay(
         recorder = null
         recordingFile?.delete()
         recordingFile = null
+        recordingReady = false
         recording = false
     }
 
     fun stopAndSendVoiceNote() {
+        if (loading) return
         val current = recorder
         val file = recordingFile
+        val alreadyFinalized = recordingReady
+        recordingReady = false
         recorder = null
         recordingFile = null
         recording = false
-        val recordingFinalized = current != null && runCatching { current.stop() }.isSuccess
+        val recordingFinalized = alreadyFinalized ||
+            (current != null && runCatching { current.stop() }.isSuccess)
         if (!recordingFinalized) error = "Voice note was too short. Try recording again."
         runCatching { current?.release() }
         if (!recordingFinalized || file == null || !file.exists() || file.length() == 0L || activeSession == null || activeRoomId == null) {
@@ -1104,6 +1127,38 @@ internal fun MetrolistChatOverlay(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                    if (recordingReady) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(16.dp),
+                        ) {
+                            Column(Modifier.padding(12.dp)) {
+                                Text("Voice note ready")
+                                Text(
+                                    "Recording limit reached. Your recording has been preserved.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                ) {
+                                    TextButton(
+                                        onClick = { cancelVoiceRecording() }
+                                    ) {
+                                        Text("Cancel")
+                                    }
+                                    TextButton(
+                                        enabled = !loading,
+                                        onClick = { stopAndSendVoiceNote() }
+                                    ) {
+                                        Text("Send VN")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (recording) {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
