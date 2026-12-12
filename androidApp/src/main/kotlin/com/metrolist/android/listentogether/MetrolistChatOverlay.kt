@@ -114,8 +114,8 @@ internal fun MetrolistChatOverlay(
     var draft by remember(roomId) { mutableStateOf("") }
     var loading by remember(roomId) { mutableStateOf(false) }
     var error by remember(roomId) { mutableStateOf<String?>(null) }
-    var editing by remember { mutableStateOf<MetrolistChatMessage?>(null) }
-    var editText by remember { mutableStateOf("") }
+    var editing by remember(roomId) { mutableStateOf<MetrolistChatMessage?>(null) }
+    var editText by remember(roomId) { mutableStateOf("") }
     var onlineUsers by remember(roomId) { mutableStateOf<Set<String>>(emptySet()) }
     var onlineNames by remember(roomId) { mutableStateOf<List<String>>(emptyList()) }
     var recording by remember(roomId) { mutableStateOf(false) }
@@ -239,9 +239,17 @@ internal fun MetrolistChatOverlay(
                         }
                     }
                 },
-                onPresence = { users -> scope.launch { onlineUsers = users } },
+                onPresence = { users ->
+                    scope.launch {
+                        if (subscriptionActive.get()) onlineUsers = users
+                    }
+                },
                 onError = { message ->
-                    scope.launch { error = "Realtime reconnect needed: $message" }
+                    scope.launch {
+                        if (subscriptionActive.get()) {
+                            error = "Realtime reconnect needed: $message"
+                        }
+                    }
                 },
             )
             onDispose {
@@ -252,10 +260,21 @@ internal fun MetrolistChatOverlay(
     }
 
     fun startVoiceRecording() {
-        if (recording || activeSession == null || activeRoomId == null) return
-        runCatching {
-            val file = File(context.cacheDir, "lt-voice-${System.currentTimeMillis()}.m4a")
-            val mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context) else MediaRecorder()
+        if (!open || loading || recording || groupVoiceActive || callJoining ||
+            activeSession == null || activeRoomId == null
+        ) return
+
+        val file = File.createTempFile("lt-voice-", ".m4a", context.cacheDir)
+        var pendingRecorder: MediaRecorder? = null
+
+        try {
+            val mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(context)
+            } else {
+                MediaRecorder()
+            }
+
+            pendingRecorder = mediaRecorder
             mediaRecorder.setAudioSource(MediaRecorder.AudioSource.MIC)
             mediaRecorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             mediaRecorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
@@ -264,11 +283,25 @@ internal fun MetrolistChatOverlay(
             mediaRecorder.setOutputFile(file.absolutePath)
             mediaRecorder.prepare()
             mediaRecorder.start()
+
             recorder = mediaRecorder
             recordingFile = file
             recording = true
             error = null
-        }.onFailure { error = it.message ?: "Couldn't start voice recording." }
+        } catch (e: Exception) {
+            runCatching { pendingRecorder?.release() }
+            file.delete()
+            error = e.message ?: "Couldn't start voice recording."
+        }
+    }
+
+    fun cancelVoiceRecording() {
+        runCatching { recorder?.stop() }
+        runCatching { recorder?.release() }
+        recorder = null
+        recordingFile?.delete()
+        recordingFile = null
+        recording = false
     }
 
     fun stopAndSendVoiceNote() {
@@ -277,7 +310,7 @@ internal fun MetrolistChatOverlay(
         recorder = null
         recordingFile = null
         recording = false
-        val recordingFinalized = runCatching { current?.stop() }.isSuccess
+        val recordingFinalized = current != null && runCatching { current.stop() }.isSuccess
         if (!recordingFinalized) error = "Voice note was too short. Try recording again."
         runCatching { current?.release() }
         if (!recordingFinalized || file == null || !file.exists() || file.length() == 0L || activeSession == null || activeRoomId == null) {
@@ -315,7 +348,7 @@ internal fun MetrolistChatOverlay(
     }
     val callMicrophonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
-            if (!callJoining) {
+            if (!callJoining && !recording) {
                 val manager = voiceCallManager
                 if (manager != null) {
                     callJoining = true
@@ -398,11 +431,11 @@ internal fun MetrolistChatOverlay(
                         } ?: throw IllegalStateException("Couldn't read the selected file.")
 
                         repository.uploadMedia(
-                            current,
+                            chatAuth.refreshGuestSession(current),
                             currentRoom,
                             tempFile,
                             mime,
-                            if (mime == "image/gif") "gif" else expectedType,
+                            if (mime == "image/gif" && expectedType != "sticker") "gif" else expectedType,
                             ext,
                         )
                         repository.fetchMessages(chatAuth.refreshGuestSession(current), currentRoom)
@@ -790,7 +823,7 @@ internal fun MetrolistChatOverlay(
                                         onClick = { showAttachments = false; stickerPicker.launch("image/*") },
                                     ) { Text("Sticker") }
                                     TextButton(
-                                        enabled = !loading,
+                                        enabled = !loading && !groupVoiceActive && !callJoining,
                                         onClick = {
                                             showAttachments = false
                                             if (recording) stopAndSendVoiceNote()
@@ -825,7 +858,32 @@ internal fun MetrolistChatOverlay(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    if (showStickers) {
+                    if (recording) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "● Recording",
+                                    modifier = Modifier.weight(1f),
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                TextButton(onClick = { cancelVoiceRecording() }) {
+                                    Text("Cancel")
+                                }
+                                TextButton(onClick = { stopAndSendVoiceNote() }) {
+                                    Text("Send VN")
+                                }
+                            }
+                        }
+                    }
+                    if (showStickers && !recording) {
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -883,7 +941,7 @@ internal fun MetrolistChatOverlay(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 TextButton(
-                                    enabled = voiceCallManager != null && !recording && !callState.contains("Preparing group voice"),
+                                    enabled = voiceCallManager != null && !recording && !callJoining && !callState.contains("Preparing group voice"),
                                     onClick = {
                                         if (groupVoiceActive) {
                                             scope.launch {
@@ -892,7 +950,7 @@ internal fun MetrolistChatOverlay(
                                                 MetrolistVoiceCallService.stop(context)
                                             }
                                         } else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                                            if (!callJoining) {
+                                            if (!callJoining && !recording) {
                                                 val manager = voiceCallManager
                                                 if (manager != null) {
                                                     callJoining = true
@@ -951,22 +1009,24 @@ internal fun MetrolistChatOverlay(
                     ) {
                         OutlinedTextField(
                             value = draft,
-                            onValueChange = { draft = it },
+                            onValueChange = { draft = it.take(5000) },
                             modifier = Modifier.weight(1f),
                             placeholder = { Text("Message...") },
                             maxLines = 4,
-                            enabled = !loading,
+                            enabled = !loading && !recording,
+                            shape = RoundedCornerShape(22.dp),
                         )
-                        IconButton(
-                            enabled = draft.isNotBlank() && !loading,
+                        TextButton(
+                            enabled = draft.isNotBlank() && !loading && !recording,
                             onClick = {
                                 val text = draft.trim()
-                                draft = ""
                                 scope.launch {
                                     loading = true
                                     runCatching { withContext(Dispatchers.IO) { repository.sendText(chatAuth.refreshGuestSession(activeSession), activeRoomId, text) } }
                                         .onFailure { error = it.message ?: "Send failed." }
                                         .onSuccess {
+                                            draft = ""
+                                            error = null
                                             runCatching { withContext(Dispatchers.IO) { repository.fetchMessages(chatAuth.refreshGuestSession(activeSession), activeRoomId) } }
                                                 .onSuccess { messages = it }
                                         }
@@ -1059,12 +1119,13 @@ internal fun MetrolistChatOverlay(
                         }) { Text("Save API key") }
                     } else {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { giphyStickersMode = false; giphyResults = emptyList() }) { Text("GIFs") }
-                            OutlinedButton(onClick = { giphyStickersMode = true; giphyResults = emptyList() }) { Text("Stickers") }
+                            OutlinedButton(enabled = !giphyLoading && !loading, onClick = { giphyStickersMode = false; giphyResults = emptyList() }) { Text("GIFs") }
+                            OutlinedButton(enabled = !giphyLoading && !loading, onClick = { giphyStickersMode = true; giphyResults = emptyList() }) { Text("Stickers") }
                         }
                         OutlinedTextField(
                             value = giphyQuery,
                             onValueChange = { giphyQuery = it.take(50) },
+                            enabled = !giphyLoading && !loading,
                             modifier = Modifier.fillMaxWidth(),
                             label = { Text("Search") },
                             singleLine = true,
