@@ -238,9 +238,12 @@ internal fun MetrolistChatOverlay(
     }
     DisposableEffect(giphyImageLoader) {
         onDispose {
-            giphyImageLoader.shutdown()
-            giphyNetworkClient.dispatcher.cancelAll()
-            giphyNetworkClient.connectionPool.evictAll()
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                runCatching { giphyImageLoader.shutdown() }
+                runCatching { giphyNetworkClient.dispatcher.cancelAll() }
+                runCatching { giphyNetworkClient.connectionPool.evictAll() }
+                giphyNetworkClient.dispatcher.executorService.shutdown()
+            }
         }
     }
     var voiceNotePlayer by remember(roomId) {
