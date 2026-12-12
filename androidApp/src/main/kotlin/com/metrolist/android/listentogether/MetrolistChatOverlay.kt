@@ -281,6 +281,12 @@ internal fun MetrolistChatOverlay(
     val chatAuth = remember(context) { MetrolistChatAuth(context) }
     val realtime = remember { MetrolistChatRealtime() }
     val refreshMutex = remember(roomId) { Mutex() }
+    var historyLimit by remember(roomId) {
+        mutableStateOf(100)
+    }
+    var historyLoading by remember(roomId) {
+        mutableStateOf(false)
+    }
     val activeSession = session
     val activeRoomId = roomId
     val groupVoiceActive = callState.contains("Group voice connected") || callState.contains("Group voice reconnecting")
@@ -356,7 +362,7 @@ internal fun MetrolistChatOverlay(
         suspend fun refreshMessages() {
             runCatching {
                 val fresh = withContext(Dispatchers.IO) { chatAuth.refreshGuestSession(activeSession) }
-                withContext(Dispatchers.IO) { repository.fetchMessages(fresh, activeRoomId) }
+                withContext(Dispatchers.IO) { repository.fetchMessageHistory(fresh, activeRoomId, historyLimit) }
             }.onSuccess {
                 messages = it
                 error = null
@@ -386,7 +392,7 @@ internal fun MetrolistChatOverlay(
                             try {
                                 val updated = withContext(Dispatchers.IO) {
                                     val fresh = chatAuth.refreshGuestSession(activeSession)
-                                    repository.fetchMessages(fresh, activeRoomId)
+                                    repository.fetchMessageHistory(fresh, activeRoomId, historyLimit)
                                 }
                                 if (subscriptionActive.get()) {
                                     messages = updated
@@ -552,7 +558,7 @@ internal fun MetrolistChatOverlay(
                         uploadControl = control,
                     )
                     try {
-                        repository.fetchMessages(chatAuth.refreshGuestSession(activeSession), activeRoomId)
+                        repository.fetchMessageHistory(chatAuth.refreshGuestSession(activeSession), activeRoomId, historyLimit)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -692,7 +698,7 @@ internal fun MetrolistChatOverlay(
                         uploadControl = control,
                         )
                         try {
-                        repository.fetchMessages(chatAuth.refreshGuestSession(current), currentRoom)
+                        repository.fetchMessageHistory(chatAuth.refreshGuestSession(current), currentRoom, historyLimit)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -856,7 +862,7 @@ internal fun MetrolistChatOverlay(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Listen Together Chat", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                        Text("${messages.size} recent messages · ${onlineUsers.size} online", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("${messages.size} loaded messages · ${onlineUsers.size} online", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (onlineNames.isNotEmpty()) Text(onlineNames.joinToString(" · "), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                     }
                     TextButton(onClick = { open = false }) {
@@ -873,6 +879,57 @@ internal fun MetrolistChatOverlay(
                         reverseLayout = false,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        if (messages.size >= historyLimit &&
+                            historyLimit < 500
+                        ) {
+                            item(key = "load-older-messages") {
+                                TextButton(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    enabled = !loading && !historyLoading,
+                                    onClick = {
+                                        historyLoading = true
+                                        scope.launch {
+                                            try {
+                                                refreshMutex.withLock {
+                                                    val nextLimit =
+                                                        (historyLimit + 100)
+                                                            .coerceAtMost(500)
+
+                                                    val updated =
+                                                        withContext(Dispatchers.IO) {
+                                                            val fresh =
+                                                                chatAuth.refreshGuestSession(activeSession)
+
+                                                            repository.fetchMessageHistory(
+                                                                fresh,
+                                                                activeRoomId,
+                                                                nextLimit,
+                                                            )
+                                                        }
+
+                                                    historyLimit = nextLimit
+                                                    messages = updated
+                                                    error = null
+                                                }
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (e: Exception) {
+                                                error = "Couldn't load older messages."
+                                            } finally {
+                                                historyLoading = false
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Text(
+                                        if (historyLoading)
+                                            "Loading history…"
+                                        else "Load older messages"
+                                    )
+                                }
+                            }
+                        }
+
                         items(messages, key = { it.id }) { message ->
                             val own = message.senderId == activeSession.userId
                             Row(
@@ -1275,7 +1332,7 @@ internal fun MetrolistChatOverlay(
                                         loading = true
                                         runCatching { withContext(Dispatchers.IO) { repository.sendText(chatAuth.refreshGuestSession(current), room, sticker) } }
                                             .onFailure { error = it.message ?: "Sticker failed to send." }
-                                            .onSuccess { runCatching { withContext(Dispatchers.IO) { repository.fetchMessages(chatAuth.refreshGuestSession(current), room) } }.onSuccess { messages = it } }
+                                            .onSuccess { runCatching { withContext(Dispatchers.IO) { repository.fetchMessageHistory(chatAuth.refreshGuestSession(current), room, historyLimit) } }.onSuccess { messages = it } }
                                         loading = false
                                     }
                                     showStickers = false
@@ -1469,7 +1526,7 @@ internal fun MetrolistChatOverlay(
                                         .onSuccess {
                                             draft = ""
                                             error = null
-                                            runCatching { withContext(Dispatchers.IO) { repository.fetchMessages(chatAuth.refreshGuestSession(activeSession), activeRoomId) } }
+                                            runCatching { withContext(Dispatchers.IO) { repository.fetchMessageHistory(chatAuth.refreshGuestSession(activeSession), activeRoomId, historyLimit) } }
                                                 .onSuccess { messages = it }
                                         }
                                     loading = false
@@ -1515,7 +1572,7 @@ internal fun MetrolistChatOverlay(
                                 withContext(Dispatchers.IO) {
                                     val fresh = chatAuth.refreshGuestSession(current)
                                     repository.editText(fresh, target.id, updatedText)
-                                    repository.fetchMessages(fresh, room)
+                                    repository.fetchMessageHistory(fresh, room, historyLimit)
                                 }
                             }.onSuccess {
                                 messages = it
@@ -1677,7 +1734,7 @@ internal fun MetrolistChatOverlay(
                                                 withContext(Dispatchers.IO) {
                                                     val fresh = chatAuth.refreshGuestSession(current)
                                                     repository.sendExternalGif(fresh, room, item.id, giphyStickersMode)
-                                                    repository.fetchMessages(fresh, room)
+                                                    repository.fetchMessageHistory(fresh, room, historyLimit)
                                                 }
                                             }.onSuccess { messages = it; giphyError = null }
                                                 .onFailure { giphyError = it.message ?: "Couldn't share this item." }
