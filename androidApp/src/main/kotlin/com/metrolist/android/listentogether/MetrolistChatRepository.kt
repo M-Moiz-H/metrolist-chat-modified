@@ -71,6 +71,10 @@ internal class ChatUploadControl {
         activeCall = null
     }
 
+    fun canCancel(): Boolean = synchronized(lock) {
+        !cancelled && !finalizing
+    }
+
     fun isCancelled(): Boolean = synchronized(lock) {
         cancelled
     }

@@ -133,6 +133,19 @@ internal fun MetrolistChatOverlay(
     var messages by remember(roomId) { mutableStateOf<List<MetrolistChatMessage>>(emptyList()) }
     var draft by remember(roomId) { mutableStateOf("") }
     var loading by remember(roomId) { mutableStateOf(false) }
+    var activeUpload by remember(roomId) {
+        mutableStateOf<ChatUploadControl?>(null)
+    }
+    var uploadCanCancel by remember(roomId) {
+        mutableStateOf(false)
+    }
+
+    DisposableEffect(roomId) {
+        onDispose {
+            activeUpload?.cancel()
+        }
+    }
+
     val uploadProgress = remember(roomId) {
         java.util.concurrent.atomic.AtomicInteger(-1)
     }
@@ -155,11 +168,13 @@ internal fun MetrolistChatOverlay(
         if (loading) {
             while (true) {
                 visibleUploadProgress = uploadProgress.get()
+                uploadCanCancel = activeUpload?.canCancel() == true
                 delay(150L)
             }
         } else {
             uploadProgress.set(-1)
             visibleUploadProgress = -1
+            uploadCanCancel = false
         }
     }
     var error by remember(roomId) { mutableStateOf<String?>(null) }
@@ -514,10 +529,17 @@ internal fun MetrolistChatOverlay(
             file.delete()
             return
         }
+        val control = ChatUploadControl()
+        activeUpload = control
+        uploadCanCancel = true
+        uploadProgress.set(-1)
+        loading = true
+
         scope.launch {
-            loading = true
+            try {
             runCatching {
                 withContext(Dispatchers.IO) {
+                    control.checkActive()
                     uploadProgress.set(0)
                     repository.uploadMedia(
                         chatAuth.refreshGuestSession(activeSession),
@@ -527,6 +549,7 @@ internal fun MetrolistChatOverlay(
                         "voice",
                         "m4a",
                         onProgress = { uploadProgress.set(it) },
+                        uploadControl = control,
                     )
                     try {
                         repository.fetchMessages(chatAuth.refreshGuestSession(activeSession), activeRoomId)
@@ -542,9 +565,21 @@ internal fun MetrolistChatOverlay(
                     "Voice note sent. Waiting for chat synchronization."
                 else null
             }
-                .onFailure { error = it.message ?: "Voice note upload failed." }
-            file.delete()
-            loading = false
+                .onFailure {
+                    if (control.isCancelled()) {
+                        error = "Upload cancelled."
+                    } else if (it is CancellationException) {
+                        throw it
+                    } else {
+                        error = "Voice note upload failed. Check chat before sending again."
+                    }
+                }
+            } finally {
+                file.delete()
+                activeUpload = null
+                uploadCanCancel = false
+                loading = false
+            }
         }
     }
 
@@ -597,10 +632,17 @@ internal fun MetrolistChatOverlay(
         if (loading || recording || !open) return
         val current = activeSession ?: return
         val currentRoom = activeRoomId ?: return
+        val control = ChatUploadControl()
+        activeUpload = control
+        uploadCanCancel = true
+        uploadProgress.set(-1)
+        loading = true
+
         scope.launch {
-            loading = true
+            try {
             runCatching {
                 withContext(Dispatchers.IO) {
+                    control.checkActive()
                     val mime = context.contentResolver.getType(uri)
                         ?: if (expectedType in setOf("image", "sticker")) "image/jpeg" else "video/mp4"
                     val supportedMimeTypes = if (expectedType in setOf("image", "sticker")) {
@@ -626,6 +668,7 @@ internal fun MetrolistChatOverlay(
                                 val buffer = ByteArray(64 * 1024)
                                 var total = 0L
                                 while (true) {
+                                    control.checkActive()
                                     val count = input.read(buffer)
                                     if (count < 0) break
                                     total += count
@@ -646,6 +689,7 @@ internal fun MetrolistChatOverlay(
                             if (mime == "image/gif" && expectedType != "sticker") "gif" else expectedType,
                             ext,
                             onProgress = { uploadProgress.set(it) },
+                        uploadControl = control,
                         )
                         try {
                         repository.fetchMessages(chatAuth.refreshGuestSession(current), currentRoom)
@@ -664,9 +708,19 @@ internal fun MetrolistChatOverlay(
                     "Attachment sent. Waiting for chat synchronization."
                 else null
             }.onFailure {
-                error = it.message ?: "Attachment upload failed."
+                if (control.isCancelled()) {
+                    error = "Upload cancelled."
+                } else if (it is CancellationException) {
+                    throw it
+                } else {
+                    error = "Attachment upload failed. Check chat before sending again."
+                }
             }
-            loading = false
+            } finally {
+                activeUpload = null
+                uploadCanCancel = false
+                loading = false
+            }
         }
     }
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -1345,23 +1399,46 @@ internal fun MetrolistChatOverlay(
                             }
                         }
                     }
-                    if (loading && visibleUploadProgress >= 0) {
+                    if (loading && activeUpload != null) {
                         Column(
                             modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                if (visibleUploadProgress < 100)
-                                    "Uploading… $visibleUploadProgress%"
-                                else "Finishing attachment…",
+                                when {
+                                    activeUpload?.isCancelled() == true ->
+                                        "Cancelling upload…"
+                                    !uploadCanCancel ->
+                                        "Finishing attachment…"
+                                    visibleUploadProgress < 0 ->
+                                        "Preparing attachment…"
+                                    else ->
+                                        "Uploading… $visibleUploadProgress%"
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                             )
-                            LinearProgressIndicator(
-                                progress = {
-                                    visibleUploadProgress.coerceIn(0, 100) / 100f
+                            if (visibleUploadProgress < 0) {
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    progress = {
+                                        visibleUploadProgress.coerceIn(0, 100) / 100f
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+
+                            TextButton(
+                                enabled = uploadCanCancel,
+                                onClick = {
+                                    activeUpload?.cancel()
+                                    uploadCanCancel = false
                                 },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                            ) {
+                                Text("Cancel upload")
+                            }
                         }
                     }
                     Row(
