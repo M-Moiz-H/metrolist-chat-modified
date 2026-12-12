@@ -1506,7 +1506,11 @@ internal fun MetrolistChatOverlay(
                                 contentDescription = "Open attachments"
                             },
                             enabled = !loading && !recording,
-                            onClick = { showAttachments = !showAttachments; showStickers = false },
+                            onClick = {
+                                showAttachments = !showAttachments
+                                showStickers = false
+                                showGiphySearch = false
+                            },
                         ) {
                             ChatComposerIcon("attachment")
                         }
@@ -1614,7 +1618,7 @@ internal fun MetrolistChatOverlay(
                                         )
                                     }
                                     TextButton(
-                                        enabled = !loading,
+                                        enabled = !loading && (!showGiphySearch || giphyStickersMode),
                                         onClick = {
                                             showStickers = true
                                             showGiphySearch = true
@@ -1631,7 +1635,7 @@ internal fun MetrolistChatOverlay(
                                         )
                                     }
                                     TextButton(
-                                        enabled = !loading,
+                                        enabled = !loading && (!showGiphySearch || !giphyStickersMode),
                                         onClick = {
                                             showStickers = true
                                             showGiphySearch = true
