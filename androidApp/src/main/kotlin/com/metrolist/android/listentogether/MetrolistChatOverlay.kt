@@ -1,5 +1,11 @@
 package com.metrolist.android.listentogether
 
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -893,7 +899,7 @@ internal fun MetrolistChatOverlay(
                 color = MaterialTheme.colorScheme.background,
             ) {
                 Column(
-                    modifier = Modifier.fillMaxSize().imePadding().padding(horizontal = 16.dp),
+                    modifier = Modifier.fillMaxSize().imePadding().padding(horizontal = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
@@ -901,8 +907,8 @@ internal fun MetrolistChatOverlay(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Listen Together Chat", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                        Text("${messages.size} loaded messages · ${onlineUsers.size} online", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Listen Together", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text("${onlineUsers.size} online", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (onlineNames.isNotEmpty()) Text(onlineNames.joinToString(" · "), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                     }
                     TextButton(onClick = { open = false }) {
@@ -1021,15 +1027,18 @@ internal fun MetrolistChatOverlay(
                                 horizontalArrangement = if (own) Arrangement.End else Arrangement.Start,
                             ) {
                                 Surface(
-                                    modifier = Modifier.fillMaxWidth(0.82f),
+                                    modifier = Modifier.widthIn(
+                                        max = LocalConfiguration.current.screenWidthDp.dp * 0.80f,
+                                    ),
                                     shape = RoundedCornerShape(18.dp),
                                     color = if (own) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                                 ) {
-                                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
-                                        Text(
+                                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                                        if (!own) Text(
                                             message.senderName,
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary,
                                         )
                                         val bodyText = message.body
                                         val isEmojiSticker = bodyText != null && bodyText.codePointCount(0, bodyText.length) <= 2 && bodyText.any { !it.isLetterOrDigit() }
@@ -1212,11 +1221,23 @@ internal fun MetrolistChatOverlay(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                         if (own) {
-                                            Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                                            var menuOpen by remember(message.id) { mutableStateOf(false) }
+                                            Box {
+                                                Text(
+                                                    "⋯",
+                                                    modifier = Modifier.clickable { menuOpen = true }.padding(horizontal = 10.dp, vertical = 4.dp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                                DropdownMenu(
+                                                    expanded = menuOpen,
+                                                    onDismissRequest = { menuOpen = false },
+                                                ) {
+                                                    Column {
                                                 if (message.type == "text") {
                                                     TextButton(
                                                         enabled = !loading,
                                                         onClick = {
+                                                            menuOpen = false
                                                             editing = message
                                                             editText = message.body.orEmpty()
                                                         },
@@ -1226,6 +1247,7 @@ internal fun MetrolistChatOverlay(
                                                 TextButton(
                                                     enabled = !loading,
                                                     onClick = {
+                                                        menuOpen = false
                                                         scope.launch {
                                                             loading = true
                                                             runCatching { withContext(Dispatchers.IO) {
@@ -1247,6 +1269,8 @@ internal fun MetrolistChatOverlay(
                                                     },
                                                     modifier = Modifier.height(48.dp),
                                                 ) { Text("Delete") }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1294,10 +1318,6 @@ internal fun MetrolistChatOverlay(
                                 ) {
                                     TextButton(
                                         enabled = !loading && !recording,
-                                        onClick = { showAttachments = false; stickerPicker.launch("image/*") },
-                                    ) { Text("Sticker") }
-                                    TextButton(
-                                        enabled = !loading && !recording,
                                         onClick = {
                                             showAttachments = false
                                             giphyStickersMode = true
@@ -1341,11 +1361,22 @@ internal fun MetrolistChatOverlay(
                         ) {
                             ChatComposerIcon("sticker")
                         }
-                        Text(
-                            if (recording) "Recording voice note…" else "Attachments and stickers",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        TextButton(
+                            enabled = !loading && !recording,
+                            onClick = {
+                                giphyStickersMode = false
+                                giphyResults = emptyList()
+                                showGiphySearch = true
+                            },
+                        ) { Text("GIF") }
+                        TextButton(
+                            enabled = !loading && !recording,
+                            onClick = {
+                                giphyStickersMode = true
+                                giphyResults = emptyList()
+                                showGiphySearch = true
+                            },
+                        ) { Text("Stickers") }
                     }
                     if (recordingReady) {
                         Surface(
@@ -1439,7 +1470,7 @@ internal fun MetrolistChatOverlay(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                     ) {
                         Column(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Row(
@@ -1596,24 +1627,67 @@ internal fun MetrolistChatOverlay(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        OutlinedTextField(
-                            value = draft,
-                            onValueChange = { draft = it.take(5000) },
+                        Surface(
                             modifier = Modifier.weight(1f),
-                            placeholder = { Text("Write a message…") },
-                            supportingText = if (draft.length >= 4500) {
-                                { Text("${draft.length}/5000") }
-                            } else null,
-                            maxLines = 4,
-                            enabled = !loading && !recording,
-                            shape = RoundedCornerShape(22.dp),
-                        )
+                            shape = RoundedCornerShape(24.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ) {
+                            BasicTextField(
+                                value = draft,
+                                onValueChange = { draft = it.take(5000) },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                ),
+                                cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                    MaterialTheme.colorScheme.primary,
+                                ),
+                                maxLines = 4,
+                                enabled = !loading && !recording,
+                                decorationBox = { inner ->
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Box(Modifier.weight(1f)) {
+                                            if (draft.isEmpty()) {
+                                                Text(
+                                                    "Message",
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                )
+                                            }
+                                            inner()
+                                        }
+                                        if (draft.length >= 4500) {
+                                            Text(
+                                                "${draft.length}/5000",
+                                                style = MaterialTheme.typography.labelSmall,
+                                            )
+                                        }
+                                    }
+                                },
+                            )
+                        }
                         IconButton(
                             modifier = Modifier.semantics {
                                 contentDescription = "Send message"
                             },
-                            enabled = draft.isNotBlank() && !loading && !recording,
+                            enabled = !loading && (
+                                draft.isNotBlank() && !recording ||
+                                    draft.isBlank() && !groupVoiceActive && !callJoining
+                                ),
                             onClick = {
+                                if (draft.isBlank()) {
+                                    if (recording || recordingReady) {
+                                        stopAndSendVoiceNote()
+                                    } else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                        startVoiceRecording()
+                                    } else {
+                                        microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                    return@IconButton
+                                }
                                 val text = draft.trim()
                                 scope.launch {
                                     loading = true
@@ -1629,7 +1703,11 @@ internal fun MetrolistChatOverlay(
                             },
                         ) {
                             if (loading) CircularProgressIndicator(modifier = Modifier.size(22.dp))
-                            else ChatComposerIcon("send")
+                            else ChatComposerIcon(
+                                if (recording) "stop"
+                                else if (draft.isBlank()) "mic"
+                                else "send"
+                            )
                         }
                     }
                 }
@@ -1900,6 +1978,35 @@ private fun ChatComposerIcon(kind: String) {
                     topLeft = Offset(w * 0.30f, h * 0.36f),
                     size = Size(w * 0.40f, h * 0.36f),
                     style = Stroke(stroke, cap = StrokeCap.Round),
+                )
+            }
+
+            "mic" -> {
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.36f, h * 0.10f),
+                    size = Size(w * 0.28f, h * 0.52f),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(w * 0.14f),
+                    style = Stroke(stroke),
+                )
+                drawArc(
+                    color = tint,
+                    startAngle = 0f,
+                    sweepAngle = 180f,
+                    useCenter = false,
+                    topLeft = Offset(w * 0.20f, h * 0.30f),
+                    size = Size(w * 0.60f, h * 0.46f),
+                    style = Stroke(stroke),
+                )
+                line(0.50f, 0.76f, 0.50f, 0.92f)
+                line(0.32f, 0.92f, 0.68f, 0.92f)
+            }
+
+            "stop" -> {
+                drawRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.25f, h * 0.25f),
+                    size = Size(w * 0.50f, h * 0.50f),
                 )
             }
 
