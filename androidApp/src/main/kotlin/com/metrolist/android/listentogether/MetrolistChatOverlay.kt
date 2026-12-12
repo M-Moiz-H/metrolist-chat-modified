@@ -1599,7 +1599,7 @@ internal fun MetrolistChatOverlay(
                             modifier = Modifier.weight(1f),
                             placeholder = { Text("Write a message…") },
                             supportingText = if (draft.length >= 4500) {
-                                { Text("\${draft.length}/5000") }
+                                { Text("${draft.length}/5000") }
                             } else null,
                             maxLines = 4,
                             enabled = !loading && !recording,
