@@ -57,6 +57,7 @@ Deno.serve(async (req: Request) => {
 
     const authResponse = await fetch(`${supabaseUrl}/auth/v1/user`, {
       headers: { apikey: publishableKey, Authorization: authorization },
+      signal: AbortSignal.timeout(5000),
     });
     if (!authResponse.ok) return json({ error: "Invalid or expired session" }, 401);
     const user = await authResponse.json();
@@ -70,7 +71,10 @@ Deno.serve(async (req: Request) => {
     const headers = { apikey: publishableKey, Authorization: authorization };
     const activeRoomUrl = new URL(`${supabaseUrl}/rest/v1/lt_rooms`);
     activeRoomUrl.search = new URLSearchParams({ select: "id,host_id", id: `eq.${roomId}`, status: "eq.active", limit: "1" }).toString();
-    const activeRoomResponse = await fetch(activeRoomUrl, { headers });
+    const activeRoomResponse = await fetch(activeRoomUrl, {
+      headers,
+      signal: AbortSignal.timeout(5000),
+    });
     if (!activeRoomResponse.ok) return json({ error: "Couldn't verify that the Listen Together room is active" }, 403);
     const activeRooms = await activeRoomResponse.json();
     if (!Array.isArray(activeRooms) || activeRooms.length === 0) return json({ error: "This Listen Together room is no longer active" }, 403);
@@ -83,7 +87,11 @@ Deno.serve(async (req: Request) => {
       is_active: "eq.true",
       limit: "1",
     }).toString();
-    const membershipResponse = await fetch(membershipUrl, { headers });
+    const issuedAt = Math.floor(Date.now() / 1000);
+    const membershipResponse = await fetch(membershipUrl, {
+      headers,
+      signal: AbortSignal.timeout(5000),
+    });
     if (!membershipResponse.ok) {
       console.error(
         "lt-livekit-token membership lookup failed",
@@ -98,7 +106,10 @@ Deno.serve(async (req: Request) => {
 
     const profileUrl = new URL(`${supabaseUrl}/rest/v1/lt_profiles`);
     profileUrl.search = new URLSearchParams({ select: "display_name,username", user_id: `eq.${user.id}`, limit: "1" }).toString();
-    const profileResponse = await fetch(profileUrl, { headers });
+    const profileResponse = await fetch(profileUrl, {
+      headers,
+      signal: AbortSignal.timeout(5000),
+    });
     const profiles = profileResponse.ok ? await profileResponse.json() : [];
     const profile = Array.isArray(profiles) ? profiles[0] : null;
     const displayName = String(profile?.display_name || profile?.username || "Metrolist Guest").slice(0, 40);
@@ -115,7 +126,30 @@ Deno.serve(async (req: Request) => {
 
     const participantIdentity = `${user.id}:${generation}`;
 
-    const now = Math.floor(Date.now() / 1000);
+    membershipUrl.searchParams.set(
+      "voice_generation", `eq.${generation}`
+    );
+
+    const confirmation = await fetch(membershipUrl, {
+      headers,
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (!confirmation.ok) {
+      return json({ error: "Membership verification failed" }, 403);
+    }
+
+    const confirmed = await confirmation.json();
+
+    if (!Array.isArray(confirmed) || confirmed.length !== 1) {
+      return json({ error: "Voice membership changed" }, 403);
+    }
+
+    if (Math.floor(Date.now() / 1000) - issuedAt > 30) {
+      return json({ error: "Voice request expired; retry" }, 503);
+    }
+
+    const now = issuedAt;
     const token = await signLiveKitToken({
       iss: livekitApiKey,
       sub: participantIdentity,
