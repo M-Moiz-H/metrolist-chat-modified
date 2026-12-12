@@ -1,5 +1,8 @@
 package com.metrolist.android.listentogether
 
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.material3.Slider
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -255,7 +258,7 @@ internal fun MetrolistChatOverlay(
     var showStickers by remember(roomId) { mutableStateOf(false) }
     var showAttachments by remember(roomId) { mutableStateOf(false) }
     var showGiphySearch by remember(roomId) { mutableStateOf(false) }
-    var giphyQuery by remember(roomId) { mutableStateOf("reaction") }
+    var giphyQuery by remember(roomId) { mutableStateOf("") }
     var giphyResults by remember(roomId) { mutableStateOf<List<MetrolistGiphyItem>>(emptyList()) }
     var giphyLoading by remember(roomId) { mutableStateOf(false) }
     var giphyError by remember(roomId) { mutableStateOf<String?>(null) }
@@ -292,6 +295,7 @@ internal fun MetrolistChatOverlay(
             }
         }
     }
+    var voiceSpeed by remember(roomId) { mutableStateOf(1f) }
     var voicePositionMs by remember(roomId) { mutableStateOf(0) }
     var voiceDurationMs by remember(roomId) { mutableStateOf(0) }
 
@@ -1276,6 +1280,8 @@ internal fun MetrolistChatOverlay(
                                                                         if (voiceNotePlayer === prepared) {
                                                                             try {
                                                                                 prepared.start()
+                                                                                prepared.playbackParams =
+                                                                                    prepared.playbackParams.setSpeed(voiceSpeed)
                                                                                 voiceDurationMs = prepared.duration.coerceAtLeast(0)
                                                                                 voicePositionMs = 0
                                                                                 voiceNotePlaying = true
@@ -1319,6 +1325,32 @@ internal fun MetrolistChatOverlay(
                                                         )
                                                     }
                                                     if (selected && voiceNotePlaying && voiceDurationMs > 0) {
+                                                        Row {
+                                                            listOf(1f, 1.5f, 2f).forEach { speed ->
+                                                                TextButton(
+                                                                    onClick = {
+                                                                        runCatching {
+                                                                            voiceNotePlayer?.let { player ->
+                                                                                player.playbackParams =
+                                                                                    player.playbackParams.setSpeed(speed)
+                                                                            }
+                                                                        }.onSuccess {
+                                                                            voiceSpeed = speed
+                                                                        }.onFailure {
+                                                                            error = "Couldn't change playback speed."
+                                                                        }
+                                                                    },
+                                                                ) {
+                                                                    Text(
+                                                                        if (voiceSpeed == speed) {
+                                                                            "✓ ${speed}×"
+                                                                        } else {
+                                                                            "${speed}×"
+                                                                        },
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
                                                         Slider(
                                                             value = voicePositionMs.toFloat().coerceIn(
                                                                 0f,
@@ -1633,7 +1665,7 @@ internal fun MetrolistChatOverlay(
                                             showStickers = true
                                             showGiphySearch = true
                                             giphyStickersMode = false
-                                            giphyQuery = "reaction"
+                                            giphyQuery = ""
                                             giphyResults = emptyList()
                                         },
                                     ) {
@@ -1650,7 +1682,7 @@ internal fun MetrolistChatOverlay(
                                             showStickers = true
                                             showGiphySearch = true
                                             giphyStickersMode = true
-                                            giphyQuery = "cute"
+                                            giphyQuery = ""
                                             giphyResults = emptyList()
                                         },
                                     ) {
@@ -1675,7 +1707,7 @@ internal fun MetrolistChatOverlay(
                                     LaunchedEffect(giphyApiKey, giphyQuery, giphyStickersMode, searchRetry) {
                                         giphyResults = emptyList()
                                         giphyError = null
-                                        if (giphyApiKey.isNotBlank() && giphyQuery.isNotBlank()) {
+                                        if (giphyApiKey.isNotBlank()) {
                                             giphyLoading = true
                                             try {
                                                 delay(350L)
@@ -2219,9 +2251,51 @@ internal fun MetrolistChatOverlay(
                             }
                         }
 
+                        var imageScale by remember(selected.second) {
+                            mutableStateOf(1f)
+                        }
+                        var imageOffset by remember(selected.second) {
+                            mutableStateOf(Offset.Zero)
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            TextButton(onClick = {
+                                imageScale = 1f
+                                imageOffset = Offset.Zero
+                            }) {
+                                Text("Reset zoom")
+                            }
+                            Text(
+                                "${(imageScale * 100).toInt()}%",
+                                color = androidx.compose.ui.graphics.Color.White,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+
                         val imageModifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
+                            .pointerInput(selected.second) {
+                                detectTransformGestures { _, pan, zoom, _ ->
+                                    imageScale =
+                                        (imageScale * zoom).coerceIn(1f, 5f)
+                                    val maxX = size.width * (imageScale - 1f) / 2f
+                                    val maxY = size.height * (imageScale - 1f) / 2f
+                                    imageOffset = Offset(
+                                        (imageOffset.x + pan.x).coerceIn(-maxX, maxX),
+                                        (imageOffset.y + pan.y).coerceIn(-maxY, maxY),
+                                    )
+                                }
+                            }
+                            .graphicsLayer {
+                                scaleX = imageScale
+                                scaleY = imageScale
+                                translationX = imageOffset.x
+                                translationY = imageOffset.y
+                            }
 
                         if (selected.third) {
                             AsyncImage(
