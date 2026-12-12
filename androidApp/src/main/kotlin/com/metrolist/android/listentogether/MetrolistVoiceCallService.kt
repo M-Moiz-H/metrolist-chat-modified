@@ -1,5 +1,6 @@
 package com.metrolist.android.listentogether
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,6 +9,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.pm.PackageManager
+import android.util.Log
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -36,6 +39,21 @@ class MetrolistVoiceCallService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        if (intent?.action != ACTION_START) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.w("MetrolistVoiceCall", "Microphone permission unavailable")
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
         val notification = buildNotification()
         try {
             ServiceCompat.startForeground(
@@ -44,7 +62,12 @@ class MetrolistVoiceCallService : Service() {
                 notification,
                 if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0,
             )
-        } catch (_: RuntimeException) {
+        } catch (error: RuntimeException) {
+            Log.w(
+                "MetrolistVoiceCall",
+                "Foreground service startup failed: " +
+                    error.javaClass.simpleName,
+            )
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -61,6 +84,7 @@ class MetrolistVoiceCallService : Service() {
             .setContentTitle(getString(R.string.app_name))
             .setContentText("Listen Together voice call is active")
             .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(contentIntent)
