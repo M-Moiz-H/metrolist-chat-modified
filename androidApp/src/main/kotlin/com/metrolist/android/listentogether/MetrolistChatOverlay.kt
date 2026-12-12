@@ -57,6 +57,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.layout.ContentScale
 import coil3.ImageLoader
@@ -172,6 +174,11 @@ internal fun MetrolistChatOverlay(
     }
 
     LaunchedEffect(open) {
+        if (!open) {
+            onlineUsers = emptySet()
+            onlineNames = emptyList()
+            hasInitiallyScrolled = false
+        }
         if (!open && recording) {
             val activeRecorder = recorder
             recorder = null
@@ -757,7 +764,9 @@ internal fun MetrolistChatOverlay(
                                             Text("edited", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
                                         Text(
-                                            formatChatTimestamp(message.createdAt),
+                                            remember(message.createdAt) {
+                                                formatChatTimestamp(message.createdAt)
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
@@ -855,12 +864,18 @@ internal fun MetrolistChatOverlay(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         IconButton(
+                            modifier = Modifier.semantics {
+                                contentDescription = "Open attachments"
+                            },
                             enabled = !loading && !recording,
                             onClick = { showAttachments = !showAttachments; showStickers = false },
                         ) {
                             Text("＋", style = MaterialTheme.typography.headlineSmall)
                         }
                         IconButton(
+                            modifier = Modifier.semantics {
+                                contentDescription = "Open stickers"
+                            },
                             enabled = !loading && !recording,
                             onClick = { showStickers = !showStickers; showAttachments = false },
                         ) {
@@ -939,7 +954,12 @@ internal fun MetrolistChatOverlay(
                                 )
                                 Spacer(modifier = Modifier.weight(1f))
                                 Text(
-                                    if (groupVoiceActive) "Connected" else "Not connected",
+                                    when {
+                                        callJoining -> "Connecting"
+                                        callState.contains("reconnecting") -> "Reconnecting"
+                                        groupVoiceActive -> "Connected"
+                                        else -> "Not connected"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

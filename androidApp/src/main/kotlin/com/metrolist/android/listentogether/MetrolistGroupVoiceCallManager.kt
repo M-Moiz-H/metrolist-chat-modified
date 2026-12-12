@@ -31,7 +31,10 @@ class MetrolistGroupVoiceCallManager(
 ) : Closeable {
     private val appContext = context.applicationContext
     private val client = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
-    private val room: Room = LiveKit.create(appContext)
+    private val roomDelegate = lazy {
+        LiveKit.create(appContext)
+    }
+    private val room: Room by roomDelegate
     private val eventScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var eventJob: Job? = null
     private val lifecycleMutex = Mutex()
@@ -69,6 +72,7 @@ class MetrolistGroupVoiceCallManager(
                         }
                     }
                 }
+                check(!closed) { "Voice call was closed." }
                 val credentials = withContext(Dispatchers.IO) { fetchCredentials() }
                 check(!closed) { "Voice call was closed." }
                 room.connect(credentials.first, credentials.second)
@@ -82,7 +86,9 @@ class MetrolistGroupVoiceCallManager(
             } catch (error: Throwable) {
                 joined = false
                 microphoneMuted = false
-                runCatching { room.disconnect() }
+                if (roomDelegate.isInitialized()) {
+                    runCatching { room.disconnect() }
+                }
                 if (!closed) {
                     onState("Couldn't join group voice: ${error.message ?: "connection failed"}")
                 }
@@ -147,7 +153,9 @@ class MetrolistGroupVoiceCallManager(
                     runCatching { room.disconnect() }
                 }
                 microphoneMuted = false
-                runCatching { room.release() }
+                if (roomDelegate.isInitialized()) {
+                    runCatching { room.release() }
+                }
                 client.dispatcher.cancelAll()
                 client.connectionPool.evictAll()
                 client.dispatcher.executorService.shutdown()
