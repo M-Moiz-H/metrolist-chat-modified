@@ -71,6 +71,8 @@ import coil3.request.ImageRequest
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import android.os.SystemClock
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -121,6 +123,21 @@ internal fun MetrolistChatOverlay(
     var onlineUsers by remember(roomId) { mutableStateOf<Set<String>>(emptySet()) }
     var onlineNames by remember(roomId) { mutableStateOf<List<String>>(emptyList()) }
     var recording by remember(roomId) { mutableStateOf(false) }
+    var recordingSeconds by remember(roomId) { mutableStateOf(0L) }
+    var recordingStartedAt by remember(roomId) { mutableStateOf(0L) }
+    var voicePanelExpanded by remember(roomId) { mutableStateOf(false) }
+
+    LaunchedEffect(recording) {
+        if (recording) {
+            while (true) {
+                recordingSeconds =
+                    (SystemClock.elapsedRealtime() - recordingStartedAt) / 1000L
+                delay(250L)
+            }
+        } else {
+            recordingSeconds = 0L
+        }
+    }
     var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
     var recordingFile by remember { mutableStateOf<File?>(null) }
     val callState by lifecycle.voiceState.collectAsState()
@@ -306,6 +323,8 @@ internal fun MetrolistChatOverlay(
 
             recorder = mediaRecorder
             recordingFile = file
+            recordingStartedAt = SystemClock.elapsedRealtime()
+            recordingSeconds = 0L
             recording = true
             error = null
         } catch (e: Exception) {
@@ -834,7 +853,12 @@ internal fun MetrolistChatOverlay(
                                     ) { Text("Video") }
                                     TextButton(
                                         enabled = !loading && !recording,
-                                        onClick = { showAttachments = false; showGiphySearch = true },
+                                        onClick = {
+                                            showAttachments = false
+                                            giphyStickersMode = false
+                                            giphyResults = emptyList()
+                                            showGiphySearch = true
+                                        },
                                     ) { Text("GIF") }
                                 }
                                 Row(
@@ -845,6 +869,15 @@ internal fun MetrolistChatOverlay(
                                         enabled = !loading && !recording,
                                         onClick = { showAttachments = false; stickerPicker.launch("image/*") },
                                     ) { Text("Sticker") }
+                                    TextButton(
+                                        enabled = !loading && !recording,
+                                        onClick = {
+                                            showAttachments = false
+                                            giphyStickersMode = true
+                                            giphyResults = emptyList()
+                                            showGiphySearch = true
+                                        },
+                                    ) { Text("Online") }
                                     TextButton(
                                         enabled = !loading && !groupVoiceActive && !callJoining,
                                         onClick = {
@@ -898,7 +931,12 @@ internal fun MetrolistChatOverlay(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    "● Recording",
+                                    String.format(
+                                        Locale.US,
+                                        "● %02d:%02d",
+                                        recordingSeconds / 60L,
+                                        recordingSeconds % 60L,
+                                    ),
                                     modifier = Modifier.weight(1f),
                                     color = MaterialTheme.colorScheme.onErrorContainer,
                                     fontWeight = FontWeight.SemiBold,
@@ -964,6 +1002,18 @@ internal fun MetrolistChatOverlay(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
+                            TextButton(
+                                onClick = {
+                                    voicePanelExpanded = !voicePanelExpanded
+                                },
+                            ) {
+                                Text(
+                                    if (voicePanelExpanded || groupVoiceActive || callJoining)
+                                        "Voice controls"
+                                    else "Show voice controls"
+                                )
+                            }
+                            if (voicePanelExpanded || groupVoiceActive || callJoining) {
                             Text(
                                 callState,
                                 style = MaterialTheme.typography.labelMedium,
@@ -1034,10 +1084,11 @@ internal fun MetrolistChatOverlay(
                                     }) { Text(if (muteChanging) "Please wait…" else if (callMuted) "Unmute" else "Mute") }
                                 }
                             }
+                            }
                         }
                     }
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 24.dp),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -1045,7 +1096,7 @@ internal fun MetrolistChatOverlay(
                             value = draft,
                             onValueChange = { draft = it.take(5000) },
                             modifier = Modifier.weight(1f),
-                            placeholder = { Text("Message...") },
+                            placeholder = { Text("Write a message…") },
                             maxLines = 4,
                             enabled = !loading && !recording,
                             shape = RoundedCornerShape(22.dp),
