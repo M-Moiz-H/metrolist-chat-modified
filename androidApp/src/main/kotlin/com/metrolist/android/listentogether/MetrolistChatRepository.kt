@@ -21,6 +21,7 @@ data class MetrolistChatMessage(
     val senderName: String = "Guest",
     val storagePath: String? = null,
     val mediaType: String? = null,
+    val replyToId: String? = null,
 )
 
 internal class ChatUploadControl {
@@ -184,7 +185,7 @@ class MetrolistChatRepository {
         }.orEmpty()
         val raw = request(
             session,
-            "/rest/v1/lt_messages?select=id,room_id,sender_id,message_type,body,storage_path,media_metadata,created_at,edited_at&room_id=eq.$encodedRoom&order=created_at.desc,id.desc&limit=$limit$cursor",
+            "/rest/v1/lt_messages?select=id,room_id,sender_id,message_type,body,storage_path,media_metadata,created_at,edited_at,reply_to_id&room_id=eq.$encodedRoom&order=created_at.desc,id.desc&limit=$limit$cursor",
             "GET",
         )
         val rows = JSONArray(raw)
@@ -203,6 +204,8 @@ class MetrolistChatRepository {
                     editedAt = row.optString("edited_at")
                         .takeUnless { it.isBlank() || it.equals("null", ignoreCase = true) },
                     senderName = names[senderId] ?: "Guest",
+                    replyToId = row.optString("reply_to_id")
+                        .takeUnless { it.isBlank() || it.equals("null", ignoreCase = true) },
                     storagePath = row.optString("storage_path").takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) },
                     mediaType = row.optJSONObject("media_metadata")?.optString("mime_type")?.takeIf(String::isNotBlank),
                 ))
@@ -357,6 +360,7 @@ class MetrolistChatRepository {
         extension: String,
         onProgress: (Int) -> Unit = {},
         uploadControl: ChatUploadControl? = null,
+        replyToId: String? = null,
     ) {
         require(messageType in setOf("image", "video", "voice", "gif", "sticker"))
         require(file.isFile && file.length() in 1..(50L * 1024 * 1024)) {
@@ -464,6 +468,7 @@ class MetrolistChatRepository {
         val row = JSONArray().put(JSONObject()
             .put("room_id", roomId).put("sender_id", session.userId)
             .put("message_type", messageType).put("storage_path", path)
+            .put("reply_to_id", replyToId ?: JSONObject.NULL)
             .put("media_metadata", JSONObject().put("mime_type", mimeType).put("size_bytes", size)))
         try {
             request(session, "/rest/v1/lt_messages", "POST", row.toString(), prefer = "return=minimal")
@@ -485,6 +490,7 @@ class MetrolistChatRepository {
         roomId: String,
         giphyId: String,
         sticker: Boolean = false,
+        replyToId: String? = null,
     ) {
         require(giphyId.matches(Regex("[A-Za-z0-9]{3,80}"))) { "Invalid GIPHY content ID." }
         val payload = JSONArray().put(
@@ -493,6 +499,7 @@ class MetrolistChatRepository {
                 .put("sender_id", session.userId)
                 .put("message_type", if (sticker) "sticker" else "gif")
                 // Store only the provider ID. GIPHY media URLs/assets are resolved client-side and never persisted.
+                .put("reply_to_id", replyToId ?: JSONObject.NULL)
                 .put("body", "giphy:$giphyId"),
         )
         request(session, "/rest/v1/lt_messages", "POST", payload.toString(), prefer = "return=minimal")
@@ -502,6 +509,7 @@ class MetrolistChatRepository {
         session: MetrolistChatAuth.GuestSession,
         roomId: String,
         body: String,
+        replyToId: String? = null,
     ) {
         require(body.isNotBlank() && body.length <= 5000) { "Messages must contain 1–5000 characters." }
         val payload = JSONArray().put(
@@ -509,6 +517,7 @@ class MetrolistChatRepository {
                 .put("room_id", roomId)
                 .put("sender_id", session.userId)
                 .put("message_type", "text")
+                .put("reply_to_id", replyToId ?: JSONObject.NULL)
                 .put("body", body),
         )
         request(

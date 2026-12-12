@@ -142,6 +142,9 @@ internal fun MetrolistChatOverlay(
     var open by remember(roomId) { mutableStateOf(false) }
     var messages by remember(roomId) { mutableStateOf<List<MetrolistChatMessage>>(emptyList()) }
     var draft by remember(roomId) { mutableStateOf("") }
+    var replyingTo by remember(roomId) {
+        mutableStateOf<MetrolistChatMessage?>(null)
+    }
     var loading by remember(roomId) { mutableStateOf(false) }
     var activeUpload by remember(roomId) {
         mutableStateOf<ChatUploadControl?>(null)
@@ -601,6 +604,7 @@ internal fun MetrolistChatOverlay(
             file.delete()
             return
         }
+        val replyId = replyingTo?.id
         val control = ChatUploadControl()
         activeUpload = control
         uploadCanCancel = true
@@ -622,10 +626,12 @@ internal fun MetrolistChatOverlay(
                         "m4a",
                         onProgress = { uploadProgress.set(it) },
                         uploadControl = control,
+                        replyToId = replyId,
                     )
                     Unit
                 }
             }.onSuccess {
+                replyingTo = null
                 refreshRequests.trySend(Unit)
                 error = null
             }
@@ -696,6 +702,7 @@ internal fun MetrolistChatOverlay(
         if (loading || recording || !open) return
         val current = activeSession ?: return
         val currentRoom = activeRoomId ?: return
+        val replyId = replyingTo?.id
         val control = ChatUploadControl()
         activeUpload = control
         uploadCanCancel = true
@@ -754,6 +761,7 @@ internal fun MetrolistChatOverlay(
                             ext,
                             onProgress = { uploadProgress.set(it) },
                         uploadControl = control,
+                        replyToId = replyId,
                         )
                         Unit
                     } finally {
@@ -761,6 +769,7 @@ internal fun MetrolistChatOverlay(
                     }
                 }
             }.onSuccess {
+                replyingTo = null
                 refreshRequests.trySend(Unit)
                 error = null
             }.onFailure {
@@ -1043,6 +1052,31 @@ internal fun MetrolistChatOverlay(
                                     color = if (own) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                                 ) {
                                     Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                                        message.replyToId?.let { replyId ->
+                                            val original = messages.firstOrNull {
+                                                it.id == replyId
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f),
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.padding(8.dp),
+                                                ) {
+                                                    Text(
+                                                        original?.senderName ?: "Original message",
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                    )
+                                                    Text(
+                                                        original?.let { chatReplyPreview(it) }
+                                                            ?: "Message unavailable in loaded history",
+                                                        maxLines = 2,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                    )
+                                                }
+                                            }
+                                        }
                                         if (!own) Text(
                                             message.senderName,
                                             style = MaterialTheme.typography.labelSmall,
@@ -1297,7 +1331,7 @@ internal fun MetrolistChatOverlay(
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
-                                        if (own) {
+                                        run {
                                             var menuOpen by remember(message.id) { mutableStateOf(false) }
                                             Box {
                                                 Text(
@@ -1310,7 +1344,14 @@ internal fun MetrolistChatOverlay(
                                                     onDismissRequest = { menuOpen = false },
                                                 ) {
                                                     Column {
-                                                if (message.type == "text") {
+                                                TextButton(
+                                                    enabled = !loading && !recording,
+                                                    onClick = {
+                                                        menuOpen = false
+                                                        replyingTo = message
+                                                    },
+                                                ) { Text("Reply") }
+                                                if (own && message.type == "text") {
                                                     TextButton(
                                                         enabled = !loading,
                                                         onClick = {
@@ -1321,7 +1362,7 @@ internal fun MetrolistChatOverlay(
                                                         modifier = Modifier.height(48.dp),
                                                     ) { Text("Edit") }
                                                 }
-                                                TextButton(
+                                                if (own) TextButton(
                                                     enabled = !loading,
                                                     onClick = {
                                                         menuOpen = false
@@ -1526,11 +1567,13 @@ internal fun MetrolistChatOverlay(
                                 TextButton(enabled = !loading, onClick = {
                                     val current = activeSession
                                     val room = activeRoomId
+                                    val replyId = replyingTo?.id
                                     if (current != null && room != null) scope.launch {
                                         loading = true
-                                        runCatching { withContext(Dispatchers.IO) { repository.sendText(chatAuth.refreshGuestSession(current), room, sticker) } }
+                                        runCatching { withContext(Dispatchers.IO) { repository.sendText(chatAuth.refreshGuestSession(current), room, sticker, replyId) } }
                                             .onFailure { error = it.message ?: "Sticker failed to send." }
                                             .onSuccess {
+                                                replyingTo = null
                                                 refreshRequests.trySend(Unit)
                                                 error = null
                                             }
@@ -1700,6 +1743,35 @@ internal fun MetrolistChatOverlay(
                             }
                         }
                     }
+                    replyingTo?.let { target ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "Replying to " + target.senderName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        chatReplyPreview(target),
+                                        maxLines = 2,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                                TextButton(
+                                    enabled = !loading && !recording,
+                                    onClick = { replyingTo = null },
+                                ) { Text("Cancel") }
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1771,12 +1843,14 @@ internal fun MetrolistChatOverlay(
                                     return@IconButton
                                 }
                                 val text = draft.trim()
+                                val replyId = replyingTo?.id
                                 scope.launch {
                                     loading = true
-                                    runCatching { withContext(Dispatchers.IO) { repository.sendText(chatAuth.refreshGuestSession(activeSession), activeRoomId, text) } }
+                                    runCatching { withContext(Dispatchers.IO) { repository.sendText(chatAuth.refreshGuestSession(activeSession), activeRoomId, text, replyId) } }
                                         .onFailure { error = it.message ?: "Send failed." }
                                         .onSuccess {
                                             draft = ""
+                                            replyingTo = null
                                             error = null
                                             refreshRequests.trySend(Unit)
                                         }
@@ -2059,16 +2133,18 @@ internal fun MetrolistChatOverlay(
                                         val current = activeSession
                                         val room = activeRoomId
                                         val sendSticker = giphyStickersMode
+                                        val replyId = replyingTo?.id
                                         if (current != null && room != null) scope.launch {
                                             loading = true
                                             runCatching {
                                                 withContext(Dispatchers.IO) {
                                                     val fresh = chatAuth.refreshGuestSession(current)
-                                                    repository.sendExternalGif(fresh, room, item.id, sendSticker)
+                                                    repository.sendExternalGif(fresh, room, item.id, sendSticker, replyId)
                                                 }
                                             }.onSuccess {
                                                 refreshRequests.trySend(Unit)
                                                 giphyError = null
+                                                replyingTo = null
                                             }
                                                 .onFailure { giphyError = it.message ?: "Couldn't share this item." }
                                             loading = false
@@ -2308,3 +2384,14 @@ private fun chatVoiceTime(milliseconds: Int): String {
     val seconds = milliseconds.coerceAtLeast(0) / 1000
     return "${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
 }
+
+
+private fun chatReplyPreview(message: MetrolistChatMessage): String =
+    when (message.type) {
+        "voice" -> "Voice note"
+        "image" -> "Photo"
+        "video" -> "Video"
+        "gif" -> "GIF"
+        "sticker" -> "Sticker"
+        else -> message.body.orEmpty().take(160)
+    }
