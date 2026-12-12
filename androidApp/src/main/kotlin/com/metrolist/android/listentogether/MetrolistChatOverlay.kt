@@ -1,5 +1,6 @@
 package com.metrolist.android.listentogether
 
+import androidx.compose.material3.Slider
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -1211,11 +1212,34 @@ internal fun MetrolistChatOverlay(
                                                         Text(
                                                             when {
                                                                 groupVoiceActive || callJoining -> "Available after call"
-                                                                selected && voiceNotePlaying -> "■ ${chatVoiceTime(voicePositionMs)} / ${chatVoiceTime(voiceDurationMs)}"
+                                                                selected && voiceNotePlaying -> "■ Stop"
                                                                 selected -> "Cancel loading"
                                                                 mediaUrl == null -> "Preparing voice note…"
                                                                 else -> "▶ Play voice note"
                                                             },
+                                                        )
+                                                    }
+                                                    if (selected && voiceNotePlaying && voiceDurationMs > 0) {
+                                                        Slider(
+                                                            value = voicePositionMs.toFloat().coerceIn(
+                                                                0f,
+                                                                voiceDurationMs.toFloat(),
+                                                            ),
+                                                            onValueChange = { position ->
+                                                                val target = position.toInt()
+                                                                runCatching {
+                                                                    voiceNotePlayer?.seekTo(target)
+                                                                }.onSuccess {
+                                                                    voicePositionMs = target
+                                                                }
+                                                            },
+                                                            valueRange = 0f..voiceDurationMs.toFloat(),
+                                                            modifier = Modifier.widthIn(max = 220.dp),
+                                                        )
+                                                        Text(
+                                                            "${chatVoiceTime(voicePositionMs)} / ${chatVoiceTime(voiceDurationMs)}",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                         )
                                                     }
                                                 }
@@ -1894,7 +1918,9 @@ internal fun MetrolistChatOverlay(
     }
 
     if (showGiphySearch) {
-        LaunchedEffect(giphyApiKey, giphyQuery, giphyStickersMode) {
+        var searchRetry by remember { mutableStateOf(0) }
+
+        LaunchedEffect(giphyApiKey, giphyQuery, giphyStickersMode, searchRetry) {
             giphyResults = emptyList()
             giphyError = null
             if (giphyApiKey.isNotBlank() && giphyQuery.isNotBlank()) {
@@ -1911,7 +1937,7 @@ internal fun MetrolistChatOverlay(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    giphyError = "Search failed. Change the query to retry."
+                    giphyError = "Search failed. Please retry."
                 } finally {
                     giphyLoading = false
                 }
@@ -1943,7 +1969,7 @@ internal fun MetrolistChatOverlay(
                         }) { Text("Save API key") }
                     } else {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(enabled = !loading, onClick = {
+                            TextButton(enabled = !loading && giphyStickersMode, onClick = {
                                 giphyResults = emptyList()
                                 giphyStickersMode = false
                                 giphyQuery = "reaction"
@@ -1955,7 +1981,7 @@ internal fun MetrolistChatOverlay(
                                     else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            TextButton(enabled = !loading, onClick = {
+                            TextButton(enabled = !loading && !giphyStickersMode, onClick = {
                                 giphyResults = emptyList()
                                 giphyStickersMode = true
                                 giphyQuery = "cute"
@@ -1981,7 +2007,17 @@ internal fun MetrolistChatOverlay(
                         } else if (giphyResults.isEmpty() && giphyError == null) {
                             Text("No results", style = MaterialTheme.typography.bodySmall)
                         }
-                        giphyError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                        giphyError?.let {
+                            Text(
+                                it,
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            TextButton(
+                                enabled = !giphyLoading && !loading,
+                                onClick = { searchRetry++ },
+                            ) { Text("Retry search") }
+                        }
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(2),
                             modifier = Modifier.height(300.dp),
