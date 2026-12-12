@@ -112,13 +112,13 @@ Deno.serve(async (req: Request) => {
       name: displayName,
       nbf: now - 5,
       iat: now,
-      exp: now + 60 * 60,
+      exp: now + 5 * 60,
       video: {
         roomJoin: true,
         room: `metrolist-${roomId}`,
         canPublish: true,
         canSubscribe: true,
-        canPublishData: true,
+        canPublishData: false,
         canPublishSources: ["microphone"],
       },
     }, livekitApiSecret);
