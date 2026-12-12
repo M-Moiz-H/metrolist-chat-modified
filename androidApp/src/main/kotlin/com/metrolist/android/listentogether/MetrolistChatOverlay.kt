@@ -193,6 +193,9 @@ internal fun MetrolistChatOverlay(
             uploadCanCancel = false
         }
     }
+    var connectionState by remember(roomId) {
+        mutableStateOf("Connecting")
+    }
     var error by remember(roomId) { mutableStateOf<String?>(null) }
     var editing by remember(roomId) { mutableStateOf<MetrolistChatMessage?>(null) }
     var editText by remember(roomId) { mutableStateOf("") }
@@ -511,6 +514,13 @@ internal fun MetrolistChatOverlay(
                 onMessage = {
                     if (subscriptionActive.get()) {
                         refreshRequests.trySend(Unit)
+                    }
+                },
+                onConnectionState = { state ->
+                    scope.launch {
+                        if (subscriptionActive.get()) {
+                            connectionState = state
+                        }
                     }
                 },
                 onPresence = { users ->
@@ -970,7 +980,29 @@ internal fun MetrolistChatOverlay(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Listen Together", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+
+                        Column {
+Text("Listen Together", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+    Text(
+        text = connectionState,
+        style = MaterialTheme.typography.labelSmall,
+        color = if (connectionState == "Connected") {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        },
+    )
+    voiceCallManager?.let { manager ->
+        val speaking by manager.speakingCount.collectAsState()
+        if (speaking > 0) {
+            Text(
+                text = "$speaking speaking",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+    }
+}
                         Text("${onlineUsers.size} online", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (onlineNames.isNotEmpty()) Text(onlineNames.joinToString(" · "), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                     }

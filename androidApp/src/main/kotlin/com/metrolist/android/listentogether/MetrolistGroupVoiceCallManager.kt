@@ -44,11 +44,18 @@ class MetrolistGroupVoiceCallManager(
     @Volatile private var microphoneMuted = false
     @Volatile private var closed = false
 
+    private val _speakingCount =
+        kotlinx.coroutines.flow.MutableStateFlow(0)
+
+    val speakingCount:
+        kotlinx.coroutines.flow.StateFlow<Int> = _speakingCount
+
     fun isMuted(): Boolean = microphoneMuted
 
     private fun disposeRoom() {
         val previous = activeRoom
         activeRoom = null
+        _speakingCount.value = 0
         joined = false
         microphoneMuted = false
 
@@ -113,6 +120,11 @@ class MetrolistGroupVoiceCallManager(
                         }
 
                         when (event) {
+                            is RoomEvent.ActiveSpeakersChanged -> {
+                                _speakingCount.value =
+                                    event.speakers.size
+                            }
+
                             is RoomEvent.ParticipantConnected,
                             is RoomEvent.ParticipantDisconnected -> {
                                 if (joined) {
@@ -139,6 +151,7 @@ class MetrolistGroupVoiceCallManager(
                             }
 
                             is RoomEvent.Reconnecting -> {
+                                _speakingCount.value = 0
                                 if (joined) {
                                     onState("Group voice reconnecting…")
                                 }
