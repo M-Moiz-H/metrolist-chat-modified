@@ -380,32 +380,58 @@ internal fun MetrolistChatOverlay(
             onDispose { }
         } else {
             val subscriptionActive = java.util.concurrent.atomic.AtomicBoolean(true)
+
+            val refreshRequests =
+                kotlinx.coroutines.channels.Channel<Unit>(
+                    kotlinx.coroutines.channels.Channel.CONFLATED,
+                )
+
+            val refreshJob = scope.launch {
+                for (request in refreshRequests) {
+                    delay(120L)
+
+                    if (!subscriptionActive.get()) break
+
+                    refreshMutex.withLock {
+                        if (!subscriptionActive.get()) return@withLock
+
+                        try {
+                            val requestedCount = historyLimit
+
+                            val updated = withContext(Dispatchers.IO) {
+                                val fresh =
+                                    chatAuth.refreshGuestSession(activeSession)
+
+                                repository.fetchMessageHistory(
+                                    fresh,
+                                    activeRoomId,
+                                    requestedCount,
+                                )
+                            }
+
+                            if (subscriptionActive.get()) {
+                                messages = updated
+                                error = null
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (subscriptionActive.get()) {
+                                error = "Couldn't refresh chat."
+                            }
+                        }
+                    }
+                }
+            }
+
             val subscription = realtime.subscribeToRoomMessages(
                 initialSession = activeSession,
                 roomId = activeRoomId,
                 username = username,
                 refreshSession = { chatAuth.refreshGuestSession(activeSession) },
                 onMessage = {
-                    scope.launch {
-                        refreshMutex.withLock {
-                            if (!subscriptionActive.get()) return@withLock
-                            try {
-                                val updated = withContext(Dispatchers.IO) {
-                                    val fresh = chatAuth.refreshGuestSession(activeSession)
-                                    repository.fetchMessageHistory(fresh, activeRoomId, historyLimit)
-                                }
-                                if (subscriptionActive.get()) {
-                                    messages = updated
-                                    error = null
-                                }
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                if (subscriptionActive.get()) {
-                                    error = e.message ?: "Couldn't refresh chat."
-                                }
-                            }
-                        }
+                    if (subscriptionActive.get()) {
+                        refreshRequests.trySend(Unit)
                     }
                 },
                 onPresence = { users ->
@@ -423,6 +449,8 @@ internal fun MetrolistChatOverlay(
             )
             onDispose {
                 subscriptionActive.set(false)
+                refreshRequests.close()
+                refreshJob.cancel()
                 subscription.close()
             }
         }
