@@ -858,8 +858,13 @@ internal fun MetrolistChatOverlay(
     LaunchedEffect(open, messages.lastOrNull()?.id) {
         if (!open || messages.isEmpty()) return@LaunchedEffect
 
+        val historyOffset =
+            if (messages.size >= historyLimit && historyLimit < 500) 1 else 0
+
+        val lastItemIndex = messages.lastIndex + historyOffset
+
         if (!hasInitiallyScrolled) {
-            messageListState.scrollToItem(messages.lastIndex)
+            messageListState.scrollToItem(lastItemIndex)
             hasInitiallyScrolled = true
             return@LaunchedEffect
         }
@@ -867,10 +872,10 @@ internal fun MetrolistChatOverlay(
         val layoutInfo = messageListState.layoutInfo
         val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
         val wasNearBottom = layoutInfo.totalItemsCount == 0 ||
-            lastVisibleIndex >= messages.size - 2
+            lastVisibleIndex >= layoutInfo.totalItemsCount - 2
 
         if (wasNearBottom) {
-            messageListState.animateScrollToItem(messages.lastIndex)
+            messageListState.animateScrollToItem(lastItemIndex)
         }
     }
 
@@ -904,7 +909,28 @@ internal fun MetrolistChatOverlay(
                 if (activeSession == null || activeRoomId == null) {
                     Text("Chat connection is not ready yet.", color = MaterialTheme.colorScheme.error)
                 } else {
-                    error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                    error?.let { message ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                message,
+                                modifier = Modifier.weight(1f),
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            TextButton(
+                                enabled = !loading && !historyLoading,
+                                onClick = {
+                                    error = null
+                                    refreshRequests.trySend(Unit)
+                                },
+                            ) {
+                                Text("Refresh")
+                            }
+                        }
+                    }
                     LazyColumn(
                         state = messageListState,
                         modifier = Modifier.fillMaxWidth().weight(1f),
@@ -957,6 +983,29 @@ internal fun MetrolistChatOverlay(
                                         if (historyLoading)
                                             "Loading history…"
                                         else "Load older messages"
+                                    )
+                                }
+                            }
+                        }
+
+                        if (messages.isEmpty()) {
+                            item(key = "empty-chat") {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 32.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        "Start the conversation",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        "Send a message, sticker or voice note.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
                             }
@@ -1549,6 +1598,9 @@ internal fun MetrolistChatOverlay(
                             onValueChange = { draft = it.take(5000) },
                             modifier = Modifier.weight(1f),
                             placeholder = { Text("Write a message…") },
+                            supportingText = if (draft.length >= 4500) {
+                                { Text("\${draft.length}/5000") }
+                            } else null,
                             maxLines = 4,
                             enabled = !loading && !recording,
                             shape = RoundedCornerShape(22.dp),
