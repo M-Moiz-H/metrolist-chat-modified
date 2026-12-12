@@ -528,9 +528,20 @@ internal fun MetrolistChatOverlay(
                         "m4a",
                         onProgress = { uploadProgress.set(it) },
                     )
-                    repository.fetchMessages(chatAuth.refreshGuestSession(activeSession), activeRoomId)
+                    try {
+                        repository.fetchMessages(chatAuth.refreshGuestSession(activeSession), activeRoomId)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
                 }
-            }.onSuccess { messages = it; error = null }
+            }.onSuccess {
+                if (it != null) messages = it
+                error = if (it == null)
+                    "Voice note sent. Waiting for chat synchronization."
+                else null
+            }
                 .onFailure { error = it.message ?: "Voice note upload failed." }
             file.delete()
             loading = false
@@ -636,14 +647,22 @@ internal fun MetrolistChatOverlay(
                             ext,
                             onProgress = { uploadProgress.set(it) },
                         )
+                        try {
                         repository.fetchMessages(chatAuth.refreshGuestSession(current), currentRoom)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
                     } finally {
                         tempFile.delete()
                     }
                 }
             }.onSuccess {
-                messages = it
-                error = null
+                if (it != null) messages = it
+                error = if (it == null)
+                    "Attachment sent. Waiting for chat synchronization."
+                else null
             }.onFailure {
                 error = it.message ?: "Attachment upload failed."
             }
