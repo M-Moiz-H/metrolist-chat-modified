@@ -307,6 +307,7 @@ class MetrolistChatRepository {
     fun createSignedMediaUrl(
         session: MetrolistChatAuth.GuestSession,
         storagePath: String,
+        forceRefresh: Boolean = false,
     ): String {
         require(storagePath.isNotBlank() && !storagePath.equals("null", ignoreCase = true)) {
             "Missing attachment storage path."
@@ -316,7 +317,7 @@ class MetrolistChatRepository {
         val now = System.nanoTime()
         synchronized(cacheLock) {
             val cached = signedUrlCache[cacheKey]
-            if (cached != null && cached.expiresAtNanos > now) {
+            if (!forceRefresh && cached != null && cached.expiresAtNanos > now) {
                 return cached.value
             }
             signedUrlCache.remove(cacheKey)

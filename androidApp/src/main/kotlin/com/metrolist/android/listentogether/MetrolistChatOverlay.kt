@@ -1175,7 +1175,11 @@ internal fun MetrolistChatOverlay(
                                                     giphyResolveError -> "🎞 ${message.type.uppercase()} unavailable"
                                                     else -> "🎞 Loading ${message.type}…"
                                                 })
-                                                if (giphyApiKey.isBlank()) TextButton(onClick = { showGiphySearch = true }) { Text("Set GIPHY key") }
+                                                if (giphyApiKey.isBlank()) TextButton(onClick = {
+                                                    showAttachments = false
+                                                    showStickers = true
+                                                    showGiphySearch = true
+                                                }) { Text("Set GIPHY key") }
                                             }
                                             if (giphyResolveError) {
                                                 TextButton(onClick = { giphyRetry++ }) {
@@ -1198,10 +1202,15 @@ internal fun MetrolistChatOverlay(
 
                                             LaunchedEffect(message.storagePath, activeSession.accessToken, mediaRetry) {
                                                 mediaFailed = false
+                                                if (mediaRetry > 0) mediaUrl = null
                                                 try {
                                                     mediaUrl = withContext(Dispatchers.IO) {
                                                         val fresh = chatAuth.refreshGuestSession(activeSession)
-                                                        repository.createSignedMediaUrl(fresh, message.storagePath)
+                                                        repository.createSignedMediaUrl(
+                                                            fresh,
+                                                            message.storagePath,
+                                                            forceRefresh = mediaRetry > 0,
+                                                        )
                                                     }
                                                 } catch (e: CancellationException) {
                                                     throw e
@@ -1436,6 +1445,7 @@ internal fun MetrolistChatOverlay(
                                                                     }
                                                                     refreshRequests.trySend(Unit)
                                                                     if (editing?.id == message.id) editing = null
+                                                                    if (replyingTo?.id == message.id) replyingTo = null
                                                                 }
                                                                 .onFailure { error = it.message ?: "Delete failed." }
                                                             loading = false
