@@ -24,6 +24,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import android.Manifest
 import android.content.pm.PackageManager
 import android.media.MediaPlayer
+import android.media.AudioAttributes
 import android.media.MediaRecorder
 import android.os.Build
 import android.net.Uri
@@ -183,6 +184,24 @@ internal fun MetrolistChatOverlay(
             giphyNetworkClient.connectionPool.evictAll()
         }
     }
+    var voiceNotePlayer by remember(roomId) {
+        mutableStateOf<MediaPlayer?>(null)
+    }
+    var voiceNoteId by remember(roomId) {
+        mutableStateOf<String?>(null)
+    }
+    var voiceNotePlaying by remember(roomId) {
+        mutableStateOf(false)
+    }
+
+    fun stopVoiceNotePlayback() {
+        val previous = voiceNotePlayer
+        voiceNotePlayer = null
+        voiceNoteId = null
+        voiceNotePlaying = false
+        runCatching { previous?.release() }
+    }
+
     val scope = rememberCoroutineScope()
     val chatAuth = remember(context) { MetrolistChatAuth(context) }
     val realtime = remember { MetrolistChatRealtime() }
@@ -193,10 +212,14 @@ internal fun MetrolistChatOverlay(
 
     LaunchedEffect(callState) {
         callMuted = voiceCallManager?.isMuted() ?: false
+        if (groupVoiceActive || callJoining) {
+            stopVoiceNotePlayback()
+        }
     }
 
     LaunchedEffect(open) {
         if (!open) {
+            stopVoiceNotePlayback()
             onlineUsers = emptySet()
             onlineNames = emptyList()
             hasInitiallyScrolled = false
@@ -306,6 +329,7 @@ internal fun MetrolistChatOverlay(
             error = "Couldn't create recording file."
             return
         }
+        stopVoiceNotePlayback()
         var pendingRecorder: MediaRecorder? = null
 
         try {
@@ -439,8 +463,9 @@ internal fun MetrolistChatOverlay(
         }
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(roomId) {
         onDispose {
+            stopVoiceNotePlayback()
             runCatching { recorder?.stop() }
             runCatching { recorder?.release() }
             recorder = null
@@ -736,43 +761,66 @@ internal fun MetrolistChatOverlay(
                                             }
                                             when {
                                                 message.type == "voice" -> {
-                                                    var playing by remember(message.id) { mutableStateOf(false) }
-                                                    var player by remember(message.id) { mutableStateOf<MediaPlayer?>(null) }
-                                                    val currentPlayer by rememberUpdatedState(player)
-                                                    DisposableEffect(message.id) {
-                                                        onDispose {
-                                                            runCatching { currentPlayer?.release() }
-                                                            player = null
-                                                        }
-                                                    }
-                                                    TextButton(enabled = mediaUrl != null, onClick = {
-                                                        val url = mediaUrl ?: return@TextButton
-                                                        if (player != null) {
-                                                            runCatching { player?.stop() }
-                                                            runCatching { player?.release() }
-                                                            player = null
-                                                            playing = false
-                                                        } else {
-                                                            runCatching {
-                                                                player = MediaPlayer().apply {
-                                                                    setDataSource(url)
-                                                                    setOnCompletionListener { playing = false; release(); player = null }
-                                                                    setOnErrorListener { mp, _, _ -> playing = false; mp.release(); player = null; true }
-                                                                    setOnPreparedListener {
-                                                                        if (player === it) {
-                                                                            it.start()
-                                                                            playing = true
+                                                    val selected = voiceNoteId == message.id
+                                                    TextButton(
+                                                        enabled = mediaUrl != null &&
+                                                            !recording &&
+                                                            !groupVoiceActive &&
+                                                            !callJoining,
+                                                        onClick = {
+                                                            val url = mediaUrl ?: return@TextButton
+                                                            if (selected) {
+                                                                stopVoiceNotePlayback()
+                                                            } else {
+                                                                stopVoiceNotePlayback()
+                                                                try {
+                                                                    val mp = MediaPlayer()
+                                                                    voiceNotePlayer = mp
+                                                                    voiceNoteId = message.id
+
+                                                                    mp.setAudioAttributes(
+                                                                        AudioAttributes.Builder()
+                                                                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                                                                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                                                            .build()
+                                                                    )
+                                                                    mp.setDataSource(url)
+                                                                    mp.setOnCompletionListener {
+                                                                        if (voiceNotePlayer === it) {
+                                                                            stopVoiceNotePlayback()
                                                                         }
                                                                     }
-                                                                    prepareAsync()
+                                                                    mp.setOnErrorListener { failed, _, _ ->
+                                                                        if (voiceNotePlayer === failed) {
+                                                                            stopVoiceNotePlayback()
+                                                                            error = "Couldn't play voice note."
+                                                                        }
+                                                                        true
+                                                                    }
+                                                                    mp.setOnPreparedListener { prepared ->
+                                                                        if (voiceNotePlayer === prepared) {
+                                                                            try {
+                                                                                prepared.start()
+                                                                                voiceNotePlaying = true
+                                                                            } catch (e: Exception) {
+                                                                                stopVoiceNotePlayback()
+                                                                                error = e.message ?: "Playback failed."
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    mp.prepareAsync()
+                                                                } catch (e: Exception) {
+                                                                    stopVoiceNotePlayback()
+                                                                    error = e.message ?: "Couldn't play voice note."
                                                                 }
-                                                            }.onFailure { error = it.message ?: "Couldn't play voice note." }
-                                                        }
-                                                    }) {
+                                                            }
+                                                        },
+                                                    ) {
                                                         Text(
                                                             when {
-                                                                playing -> "■ Stop voice note"
-                                                                player != null -> "Cancel loading"
+                                                                groupVoiceActive || callJoining -> "Available after call"
+                                                                selected && voiceNotePlaying -> "■ Stop voice note"
+                                                                selected -> "Cancel loading"
                                                                 mediaUrl == null -> "Preparing voice note…"
                                                                 else -> "▶ Play voice note"
                                                             },
