@@ -383,8 +383,12 @@ internal fun MetrolistChatOverlay(
             val subscriptionActive = java.util.concurrent.atomic.AtomicBoolean(true)
 
             val refreshJob = scope.launch {
+                var consecutiveFailures = 0
+
                 for (request in refreshRequests) {
                     delay(120L)
+
+                    var retryDelay = 0L
 
                     if (!subscriptionActive.get()) break
 
@@ -407,14 +411,35 @@ internal fun MetrolistChatOverlay(
 
                             if (subscriptionActive.get()) {
                                 messages = updated
+                                consecutiveFailures = 0
                                 error = null
                             }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
                             if (subscriptionActive.get()) {
-                                error = "Couldn't refresh chat."
+                                consecutiveFailures++
+
+                                if (consecutiveFailures <= 3) {
+                                    retryDelay = when (consecutiveFailures) {
+                                        1 -> 1000L
+                                        2 -> 2000L
+                                        else -> 4000L
+                                    }
+                                    error = "Chat synchronization interrupted. Retrying…"
+                                } else {
+                                    consecutiveFailures = 0
+                                    error = "Couldn't refresh chat. Reopen chat to retry."
+                                }
                             }
+                        }
+                    }
+
+                    if (retryDelay > 0L) {
+                        delay(retryDelay)
+
+                        if (subscriptionActive.get()) {
+                            refreshRequests.trySend(Unit)
                         }
                     }
                 }
