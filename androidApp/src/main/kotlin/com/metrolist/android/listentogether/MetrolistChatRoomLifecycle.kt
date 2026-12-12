@@ -32,6 +32,8 @@ internal class MetrolistChatRoomLifecycle(
     )
 
     private var lastHeartbeatAt: Long? = null
+    private val pendingLeaves = linkedMapOf<String, Room>()
+    private var lastLeaveRetryAt = 0L
 
     private val _voiceManager =
         MutableStateFlow<MetrolistGroupVoiceCallManager?>(null)
@@ -83,13 +85,34 @@ internal class MetrolistChatRoomLifecycle(
             )
         ) {
             releaseVoice()
-            withContext(Dispatchers.IO) {
-                val fresh = auth.refreshGuestSession(previous.session)
-                repository.leaveRoom(fresh, previous.id)
-            }
             _room.value = null
             lastHeartbeatAt = null
-            MetrolistChatCleanupWorker.enqueue(appContext)
+            pendingLeaves[previous.id] = previous
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        if (pendingLeaves.isNotEmpty() &&
+            (lastLeaveRetryAt == 0L ||
+                now - lastLeaveRetryAt >= 10_000L)
+        ) {
+            lastLeaveRetryAt = now
+            val pending = pendingLeaves.values.firstOrNull {
+                !inRoom || it.code != code
+            }
+            if (pending != null) {
+                try {
+                    withContext(Dispatchers.IO) {
+                        val fresh = auth.refreshGuestSession(pending.session)
+                        repository.leaveRoom(fresh, pending.id)
+                    }
+                    pendingLeaves.remove(pending.id)
+                    MetrolistChatCleanupWorker.enqueue(appContext)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.w(e, "Deferred chat departure will retry")
+                }
+            }
         }
 
         if (!inRoom || code.isNullOrBlank() ||
@@ -108,6 +131,7 @@ internal class MetrolistChatRoomLifecycle(
                 )
                 Room(id, code, userId, session)
             }
+            pendingLeaves.remove(registered.id)
             _room.value = registered
             lastHeartbeatAt = null
 

@@ -42,11 +42,22 @@ class MetrolistChatRealtime {
         val presenceTracked = AtomicBoolean(false)
         val messageRefreshPending = AtomicBoolean(false)
         val joinRef = AtomicReference("1")
+        val joined = AtomicBoolean(false)
+        val joinStartedAt = java.util.concurrent.atomic.AtomicLong(0L)
+        val heartbeatSentAt = java.util.concurrent.atomic.AtomicLong(0L)
+        val heartbeatRef = AtomicReference<String?>(null)
+
+        fun monotonicMillis() =
+            TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
         val retrySeconds = java.util.concurrent.atomic.AtomicLong(1L)
 
         fun send(event: String, payload: JSONObject, topicName: String = topic, join: String? = joinRef.get()) {
             val ref = refs.getAndIncrement().toString()
             val effectiveJoin = if (event == "phx_join") ref.also(joinRef::set) else join
+            if (event == "heartbeat") {
+                heartbeatRef.set(ref)
+                heartbeatSentAt.set(monotonicMillis())
+            }
             currentSocket.get()?.send(
                 JSONObject().put("topic", topicName).put("event", event)
                     .put("payload", payload).put("ref", ref)
@@ -57,6 +68,10 @@ class MetrolistChatRealtime {
         lateinit var connect: () -> Unit
         fun scheduleReconnect(reason: String? = null) {
             if (closed.get() || !reconnectPending.compareAndSet(false, true)) return
+            joined.set(false)
+            heartbeatRef.set(null)
+            currentSocket.getAndSet(null)?.cancel()
+            onPresence(emptySet())
             if (reason != null) onError(reason)
             val wait = retrySeconds.getAndUpdate { (it * 2).coerceAtMost(30L) }
             try {
@@ -83,7 +98,11 @@ class MetrolistChatRealtime {
                                 return
                             }
                             presenceTracked.set(false)
+                            joined.set(false)
+                            heartbeatRef.set(null)
+                            joinStartedAt.set(monotonicMillis())
                             online.clear()
+                            onPresence(emptySet())
                             val changes = JSONArray()
                             listOf("INSERT", "UPDATE").forEach { event ->
                                 changes.put(
@@ -108,6 +127,16 @@ class MetrolistChatRealtime {
                                 when (message.optString("event")) {
                                     "phx_reply" -> {
                                         val payload = message.optJSONObject("payload")
+                                        val replyRef = message.optString("ref")
+
+                                        if (replyRef == heartbeatRef.get()) {
+                                            heartbeatRef.set(null)
+                                            if (payload?.optString("status") != "ok") {
+                                                scheduleReconnect("Realtime heartbeat rejected.")
+                                            }
+                                            return@onSuccess
+                                        }
+
                                         if (payload?.optString("status") == "error" &&
                                             message.optString("ref") == joinRef.get()
                                         ) {
@@ -136,6 +165,8 @@ class MetrolistChatRealtime {
                                                 onError(error)
                                             }
                                         } else if (payload?.optString("status") == "ok" && message.optString("ref") == joinRef.get()) {
+                                            joined.set(true)
+                                            joinStartedAt.set(0L)
                                             retrySeconds.set(1L)
                                             onMessage.invoke()
                                             if (presenceTracked.compareAndSet(false, true)) {
@@ -146,6 +177,7 @@ class MetrolistChatRealtime {
                                         }
                                     }
                                     "postgres_changes", "broadcast" -> {
+                                        if (!joined.get()) return@onSuccess
                                         if (message.optString("event") == "broadcast" &&
                                             message.optJSONObject("payload")?.optString("event") != "lt_message_deleted"
                                         ) return@onSuccess
@@ -236,13 +268,32 @@ class MetrolistChatRealtime {
             }
         }, 45, 45, TimeUnit.SECONDS)
         scheduler.scheduleAtFixedRate({
-            if (!closed.get()) send("heartbeat", JSONObject(), topicName = "phoenix", join = null)
+            if (!closed.get() && joined.get() &&
+                heartbeatRef.get() == null
+            ) {
+                send("heartbeat", JSONObject(), topicName = "phoenix", join = null)
+            }
         }, 20, 20, TimeUnit.SECONDS)
 
-        // Reconcile deletions and missed events while the chat is subscribed.
+        // Connection watchdog only. No periodic message fetching.
         scheduler.scheduleWithFixedDelay({
-            if (!closed.get()) onMessage.invoke()
-        }, 30, 30, TimeUnit.SECONDS)
+            if (!closed.get() && currentSocket.get() != null &&
+                !reconnectPending.get()
+            ) {
+                val now = monotonicMillis()
+                val joinAt = joinStartedAt.get()
+
+                if (!joined.get() && joinAt != 0L &&
+                    now - joinAt >= 15_000L
+                ) {
+                    scheduleReconnect("Realtime join timed out.")
+                } else if (heartbeatRef.get() != null &&
+                    now - heartbeatSentAt.get() >= 15_000L
+                ) {
+                    scheduleReconnect("Realtime heartbeat timed out.")
+                }
+            }
+        }, 5, 5, TimeUnit.SECONDS)
 
         return Closeable {
             if (closed.compareAndSet(false, true)) {
