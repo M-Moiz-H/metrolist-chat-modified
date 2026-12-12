@@ -319,9 +319,11 @@ class MetrolistGroupVoiceCallManager(
                 lifecycleMutex.withLock {
                     withContext(NonCancellable) {
                         disposeRoom()
-                        client.dispatcher.cancelAll()
-                        client.connectionPool.evictAll()
-                        client.dispatcher.executorService.shutdown()
+                        withContext(Dispatchers.IO) {
+                            client.dispatcher.cancelAll()
+                            client.connectionPool.evictAll()
+                            client.dispatcher.executorService.shutdown()
+                        }
                     }
                 }
             } finally {
