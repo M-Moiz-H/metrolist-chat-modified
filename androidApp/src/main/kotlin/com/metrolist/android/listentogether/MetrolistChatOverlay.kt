@@ -1,5 +1,10 @@
 package com.metrolist.android.listentogether
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -318,6 +323,24 @@ internal fun MetrolistChatOverlay(
             mediaRecorder.setAudioSamplingRate(44_100)
             mediaRecorder.setOutputFile(file.absolutePath)
             mediaRecorder.setMaxFileSize(49L * 1024 * 1024)
+            mediaRecorder.setMaxDuration(30 * 60 * 1000)
+            mediaRecorder.setOnInfoListener { source, what, _ ->
+                if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED ||
+                    what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED
+                ) {
+                    scope.launch {
+                        if (recorder === source) {
+                            runCatching { source.stop() }
+                            runCatching { source.release() }
+                            recorder = null
+                            recordingFile?.delete()
+                            recordingFile = null
+                            recording = false
+                            error = "Recording limit reached. Please record a shorter voice note."
+                        }
+                    }
+                }
+            }
             mediaRecorder.prepare()
             mediaRecorder.start()
 
@@ -840,7 +863,8 @@ internal fun MetrolistChatOverlay(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     TextButton(
@@ -862,7 +886,8 @@ internal fun MetrolistChatOverlay(
                                     ) { Text("GIF") }
                                 }
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     TextButton(
@@ -877,7 +902,7 @@ internal fun MetrolistChatOverlay(
                                             giphyResults = emptyList()
                                             showGiphySearch = true
                                         },
-                                    ) { Text("Online") }
+                                    ) { Text("Online stickers") }
                                     TextButton(
                                         enabled = !loading && !groupVoiceActive && !callJoining,
                                         onClick = {
@@ -903,7 +928,7 @@ internal fun MetrolistChatOverlay(
                             enabled = !loading && !recording,
                             onClick = { showAttachments = !showAttachments; showStickers = false },
                         ) {
-                            Text("＋", style = MaterialTheme.typography.headlineSmall)
+                            ChatComposerIcon("attachment")
                         }
                         IconButton(
                             modifier = Modifier.semantics {
@@ -912,7 +937,7 @@ internal fun MetrolistChatOverlay(
                             enabled = !loading && !recording,
                             onClick = { showStickers = !showStickers; showAttachments = false },
                         ) {
-                            Text("☺", style = MaterialTheme.typography.headlineSmall)
+                            ChatComposerIcon("sticker")
                         }
                         Text(
                             if (recording) "Recording voice note…" else "Attachments and stickers",
@@ -1101,7 +1126,10 @@ internal fun MetrolistChatOverlay(
                             enabled = !loading && !recording,
                             shape = RoundedCornerShape(22.dp),
                         )
-                        TextButton(
+                        IconButton(
+                            modifier = Modifier.semantics {
+                                contentDescription = "Send message"
+                            },
                             enabled = draft.isNotBlank() && !loading && !recording,
                             onClick = {
                                 val text = draft.trim()
@@ -1120,7 +1148,7 @@ internal fun MetrolistChatOverlay(
                             },
                         ) {
                             if (loading) CircularProgressIndicator(modifier = Modifier.size(22.dp))
-                            else Text("Send")
+                            else ChatComposerIcon("send")
                         }
                     }
                 }
@@ -1265,4 +1293,64 @@ internal fun MetrolistChatOverlay(
         )
     }
 
+}
+
+
+@Composable
+private fun ChatComposerIcon(kind: String) {
+    val tint = MaterialTheme.colorScheme.onSurface
+    Canvas(modifier = Modifier.size(24.dp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = 2.dp.toPx()
+
+        fun line(x1: Float, y1: Float, x2: Float, y2: Float) {
+            drawLine(
+                color = tint,
+                start = Offset(w * x1, h * y1),
+                end = Offset(w * x2, h * y2),
+                strokeWidth = stroke,
+                cap = StrokeCap.Round,
+            )
+        }
+
+        when (kind) {
+            "attachment" -> {
+                drawCircle(
+                    color = tint,
+                    radius = w * 0.40f,
+                    style = Stroke(stroke),
+                )
+                line(0.30f, 0.50f, 0.70f, 0.50f)
+                line(0.50f, 0.30f, 0.50f, 0.70f)
+            }
+
+            "sticker" -> {
+                drawCircle(
+                    color = tint,
+                    radius = w * 0.40f,
+                    style = Stroke(stroke),
+                )
+                drawCircle(tint, w * 0.045f, Offset(w * 0.36f, h * 0.38f))
+                drawCircle(tint, w * 0.045f, Offset(w * 0.64f, h * 0.38f))
+                drawArc(
+                    color = tint,
+                    startAngle = 15f,
+                    sweepAngle = 150f,
+                    useCenter = false,
+                    topLeft = Offset(w * 0.30f, h * 0.36f),
+                    size = Size(w * 0.40f, h * 0.36f),
+                    style = Stroke(stroke, cap = StrokeCap.Round),
+                )
+            }
+
+            "send" -> {
+                line(0.12f, 0.15f, 0.88f, 0.50f)
+                line(0.88f, 0.50f, 0.12f, 0.85f)
+                line(0.12f, 0.85f, 0.28f, 0.50f)
+                line(0.28f, 0.50f, 0.12f, 0.15f)
+                line(0.28f, 0.50f, 0.88f, 0.50f)
+            }
+        }
+    }
 }
