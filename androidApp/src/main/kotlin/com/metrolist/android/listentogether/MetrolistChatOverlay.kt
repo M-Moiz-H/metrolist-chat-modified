@@ -145,6 +145,28 @@ internal fun MetrolistChatOverlay(
     var open by remember(roomId) { mutableStateOf(false) }
     var messages by remember(roomId) { mutableStateOf<List<MetrolistChatMessage>>(emptyList()) }
     var draft by remember(roomId) { mutableStateOf("") }
+    var showMessageSearch by remember(roomId) {
+        mutableStateOf(false)
+    }
+    var messageSearch by remember(roomId) {
+        mutableStateOf("")
+    }
+    var notificationsEnabled by remember(roomId) {
+        mutableStateOf(true)
+    }
+    var notificationBaseline by remember(roomId) {
+        mutableStateOf(false)
+    }
+    val notifiedMessages = remember(roomId) {
+        LinkedHashSet<String>()
+    }
+    val visibleMessages = remember(messages, messageSearch) {
+        val query = messageSearch.trim()
+        if (query.isEmpty()) messages else messages.filter {
+            it.body.orEmpty().contains(query, ignoreCase = true) ||
+                it.senderName.contains(query, ignoreCase = true)
+        }
+    }
     var replyingTo by remember(roomId) {
         mutableStateOf<MetrolistChatMessage?>(null)
     }
@@ -471,6 +493,55 @@ internal fun MetrolistChatOverlay(
                             }
 
                             if (subscriptionActive.get()) {
+                                val previousLatest = messages.lastOrNull()
+                                val incoming = if (
+                                    notificationBaseline &&
+                                    previousLatest != null
+                                ) {
+                                    val previousIndex = updated.indexOfFirst {
+                                        it.id == previousLatest.id
+                                    }
+                                    if (previousIndex >= 0) {
+                                        updated.drop(previousIndex + 1)
+                                    } else {
+                                        emptyList()
+                                    }
+                                } else {
+                                    emptyList()
+                                }
+
+                                val newIncoming = incoming.filter {
+                                    it.senderId != activeSession.userId &&
+                                        it.id !in notifiedMessages
+                                }
+
+                                updated.forEach {
+                                    notifiedMessages.add(it.id)
+                                }
+
+                                while (notifiedMessages.size > 1000) {
+                                    notifiedMessages.remove(
+                                        notifiedMessages.first()
+                                    )
+                                }
+
+                                if (
+                                    notificationsEnabled &&
+                                    newIncoming.isNotEmpty()
+                                ) {
+                                    val newest = newIncoming.last()
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        if (newIncoming.size == 1) {
+                                            "New message from ${newest.senderName}"
+                                        } else {
+                                            "${newIncoming.size} new chat messages"
+                                        },
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+
+                                notificationBaseline = true
                                 messages = updated
                                 consecutiveFailures = 0
                                 error = null
@@ -1005,6 +1076,45 @@ Text("Listen Together", style = MaterialTheme.typography.titleMedium, fontWeight
 }
                         Text("${onlineUsers.size} online", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (onlineNames.isNotEmpty()) Text(onlineNames.joinToString(" · "), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                        Row {
+                            TextButton(onClick = {
+                                showMessageSearch = !showMessageSearch
+                                if (!showMessageSearch) messageSearch = ""
+                            }) {
+                                Text(if (showMessageSearch) "Close search" else "Search")
+                            }
+                            TextButton(onClick = {
+                                notificationsEnabled = !notificationsEnabled
+                            }) {
+                                Text(
+                                    if (notificationsEnabled)
+                                        "Alerts on"
+                                    else
+                                        "Alerts off"
+                                )
+                            }
+                        }
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showMessageSearch,
+                        ) {
+                            Column {
+                                OutlinedTextField(
+                                    value = messageSearch,
+                                    onValueChange = {
+                                        messageSearch = it.take(200)
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true,
+                                    placeholder = {
+                                        Text("Search messages or usernames")
+                                    },
+                                )
+                                Text(
+                                    "${visibleMessages.size} matching messages",
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
                     }
                     TextButton(onClick = { open = false }) {
                         Text("Close")
@@ -1115,7 +1225,7 @@ Text("Listen Together", style = MaterialTheme.typography.titleMedium, fontWeight
                             }
                         }
 
-                        items(messages, key = { it.id }) { message ->
+                        items(visibleMessages, key = { it.id }) { message ->
                             val own = message.senderId == activeSession.userId
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -2110,6 +2220,44 @@ Text("Listen Together", style = MaterialTheme.typography.titleMedium, fontWeight
                             shape = RoundedCornerShape(24.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         ) {
+                            val mentionQuery = draft
+                                .substringAfterLast(' ')
+                                .takeIf { it.startsWith("@") }
+                                ?.drop(1)
+
+                            val mentionMatches = remember(
+                                mentionQuery,
+                                onlineNames,
+                            ) {
+                                if (mentionQuery == null) {
+                                    emptyList()
+                                } else {
+                                    onlineNames.filter {
+                                        it.startsWith(
+                                            mentionQuery,
+                                            ignoreCase = true,
+                                        )
+                                    }.take(5)
+                                }
+                            }
+
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = mentionMatches.isNotEmpty(),
+                            ) {
+                                Column {
+                                    mentionMatches.forEach { name ->
+                                        TextButton(onClick = {
+                                            draft = draft
+                                                .dropLast(
+                                                    mentionQuery.orEmpty().length + 1
+                                                ) + "@$name "
+                                        }) {
+                                            Text("@$name")
+                                        }
+                                    }
+                                }
+                            }
+
                             BasicTextField(
                                 value = draft,
                                 onValueChange = { draft = it.take(5000) },
