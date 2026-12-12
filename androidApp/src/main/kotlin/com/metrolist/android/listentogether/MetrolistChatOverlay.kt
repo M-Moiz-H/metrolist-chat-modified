@@ -281,6 +281,18 @@ internal fun MetrolistChatOverlay(
     val chatAuth = remember(context) { MetrolistChatAuth(context) }
     val realtime = remember { MetrolistChatRealtime() }
     val refreshMutex = remember(roomId) { Mutex() }
+
+    val refreshRequests = remember(roomId) {
+        kotlinx.coroutines.channels.Channel<Unit>(
+            kotlinx.coroutines.channels.Channel.CONFLATED,
+        )
+    }
+
+    DisposableEffect(refreshRequests) {
+        onDispose {
+            refreshRequests.close()
+        }
+    }
     var historyLimit by remember(roomId) {
         mutableStateOf(100)
     }
@@ -359,18 +371,7 @@ internal fun MetrolistChatOverlay(
 
     LaunchedEffect(activeRoomId, activeSession?.accessToken, open) {
         if (!open || activeRoomId == null || activeSession == null) return@LaunchedEffect
-        suspend fun refreshMessages() {
-            runCatching {
-                val fresh = withContext(Dispatchers.IO) { chatAuth.refreshGuestSession(activeSession) }
-                withContext(Dispatchers.IO) { repository.fetchMessageHistory(fresh, activeRoomId, historyLimit) }
-            }.onSuccess {
-                messages = it
-                error = null
-            }.onFailure {
-                error = it.message ?: "Couldn't load chat."
-            }
-        }
-        refreshMessages()
+        refreshRequests.trySend(Unit)
         runCatching { withContext(Dispatchers.IO) { repository.runCleanup(chatAuth.refreshGuestSession(activeSession)) } }
         MetrolistChatCleanupWorker.enqueue(context)
     }
@@ -380,11 +381,6 @@ internal fun MetrolistChatOverlay(
             onDispose { }
         } else {
             val subscriptionActive = java.util.concurrent.atomic.AtomicBoolean(true)
-
-            val refreshRequests =
-                kotlinx.coroutines.channels.Channel<Unit>(
-                    kotlinx.coroutines.channels.Channel.CONFLATED,
-                )
 
             val refreshJob = scope.launch {
                 for (request in refreshRequests) {
@@ -449,7 +445,6 @@ internal fun MetrolistChatOverlay(
             )
             onDispose {
                 subscriptionActive.set(false)
-                refreshRequests.close()
                 refreshJob.cancel()
                 subscription.close()
             }
@@ -585,19 +580,11 @@ internal fun MetrolistChatOverlay(
                         onProgress = { uploadProgress.set(it) },
                         uploadControl = control,
                     )
-                    try {
-                        repository.fetchMessageHistory(chatAuth.refreshGuestSession(activeSession), activeRoomId, historyLimit)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        null
-                    }
+                    Unit
                 }
             }.onSuccess {
-                if (it != null) messages = it
-                error = if (it == null)
-                    "Voice note sent. Waiting for chat synchronization."
-                else null
+                refreshRequests.trySend(Unit)
+                error = null
             }
                 .onFailure {
                     if (control.isCancelled()) {
@@ -725,22 +712,14 @@ internal fun MetrolistChatOverlay(
                             onProgress = { uploadProgress.set(it) },
                         uploadControl = control,
                         )
-                        try {
-                        repository.fetchMessageHistory(chatAuth.refreshGuestSession(current), currentRoom, historyLimit)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        null
-                    }
+                        Unit
                     } finally {
                         tempFile.delete()
                     }
                 }
             }.onSuccess {
-                if (it != null) messages = it
-                error = if (it == null)
-                    "Attachment sent. Waiting for chat synchronization."
-                else null
+                refreshRequests.trySend(Unit)
+                error = null
             }.onFailure {
                 if (control.isCancelled()) {
                     error = "Upload cancelled."
@@ -1176,7 +1155,10 @@ internal fun MetrolistChatOverlay(
                                                                 MetrolistChatCleanupWorker.enqueue(context)
                                                             } }
                                                                 .onSuccess {
-                                                                    messages = messages.filterNot { current -> current.id == message.id }
+                                                                    refreshMutex.withLock {
+                                                                        messages = messages.filterNot { current -> current.id == message.id }
+                                                                    }
+                                                                    refreshRequests.trySend(Unit)
                                                                     if (editing?.id == message.id) editing = null
                                                                 }
                                                                 .onFailure { error = it.message ?: "Delete failed." }
@@ -1360,7 +1342,10 @@ internal fun MetrolistChatOverlay(
                                         loading = true
                                         runCatching { withContext(Dispatchers.IO) { repository.sendText(chatAuth.refreshGuestSession(current), room, sticker) } }
                                             .onFailure { error = it.message ?: "Sticker failed to send." }
-                                            .onSuccess { runCatching { withContext(Dispatchers.IO) { repository.fetchMessageHistory(chatAuth.refreshGuestSession(current), room, historyLimit) } }.onSuccess { messages = it } }
+                                            .onSuccess {
+                                                refreshRequests.trySend(Unit)
+                                                error = null
+                                            }
                                         loading = false
                                     }
                                     showStickers = false
@@ -1554,8 +1539,7 @@ internal fun MetrolistChatOverlay(
                                         .onSuccess {
                                             draft = ""
                                             error = null
-                                            runCatching { withContext(Dispatchers.IO) { repository.fetchMessageHistory(chatAuth.refreshGuestSession(activeSession), activeRoomId, historyLimit) } }
-                                                .onSuccess { messages = it }
+                                            refreshRequests.trySend(Unit)
                                         }
                                     loading = false
                                 }
@@ -1600,10 +1584,9 @@ internal fun MetrolistChatOverlay(
                                 withContext(Dispatchers.IO) {
                                     val fresh = chatAuth.refreshGuestSession(current)
                                     repository.editText(fresh, target.id, updatedText)
-                                    repository.fetchMessageHistory(fresh, room, historyLimit)
                                 }
                             }.onSuccess {
-                                messages = it
+                                refreshRequests.trySend(Unit)
                                 editing = null
                                 error = null
                             }.onFailure {
@@ -1762,9 +1745,11 @@ internal fun MetrolistChatOverlay(
                                                 withContext(Dispatchers.IO) {
                                                     val fresh = chatAuth.refreshGuestSession(current)
                                                     repository.sendExternalGif(fresh, room, item.id, giphyStickersMode)
-                                                    repository.fetchMessageHistory(fresh, room, historyLimit)
                                                 }
-                                            }.onSuccess { messages = it; giphyError = null }
+                                            }.onSuccess {
+                                                refreshRequests.trySend(Unit)
+                                                giphyError = null
+                                            }
                                                 .onFailure { giphyError = it.message ?: "Couldn't share this item." }
                                             loading = false
                                             if (giphyError == null) showGiphySearch = false
