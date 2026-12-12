@@ -459,8 +459,8 @@ internal fun MetrolistChatOverlay(
         MetrolistChatCleanupWorker.enqueue(context)
     }
 
-    DisposableEffect(activeRoomId, activeSession?.accessToken, open) {
-        if (!open || activeRoomId == null || activeSession == null) {
+    DisposableEffect(activeRoomId, activeSession?.accessToken) {
+        if (activeRoomId == null || activeSession == null) {
             onDispose { }
         } else {
             val subscriptionActive = java.util.concurrent.atomic.AtomicBoolean(true)
@@ -506,6 +506,10 @@ internal fun MetrolistChatOverlay(
                                     } else {
                                         emptyList()
                                     }
+                                } else if (notificationBaseline &&
+                                    previousLatest == null
+                                ) {
+                                    updated
                                 } else {
                                     emptyList()
                                 }
@@ -1009,7 +1013,9 @@ internal fun MetrolistChatOverlay(
     }
 
     LaunchedEffect(open, messages.lastOrNull()?.id) {
-        if (!open || messages.isEmpty()) return@LaunchedEffect
+        if (!open || messages.isEmpty() ||
+            messageSearch.isNotBlank()
+        ) return@LaunchedEffect
 
         val historyOffset =
             if (messages.size >= historyLimit && historyLimit < 500) 1 else 0
@@ -2631,6 +2637,12 @@ private fun ChatVideoViewer(
         mutableStateOf<String?>(null)
     }
     var muted by remember(url) { mutableStateOf(true) }
+    var videoBuffering by remember(url) {
+        mutableStateOf(true)
+    }
+    var videoEnded by remember(url) {
+        mutableStateOf(false)
+    }
 
     val videoPlayer = remember(url, context) {
         ExoPlayer.Builder(context).build().apply {
@@ -2640,6 +2652,7 @@ private fun ChatVideoViewer(
             )
             volume = 0f
             setMediaItem(MediaItem.fromUri(url))
+            playWhenReady = true
         }
     }
 
@@ -2657,7 +2670,17 @@ private fun ChatVideoViewer(
         lifecycleOwner.lifecycle.addObserver(observer)
 
         val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(
+                playbackState: Int
+            ) {
+                videoBuffering =
+                    playbackState == Player.STATE_BUFFERING
+                videoEnded =
+                    playbackState == Player.STATE_ENDED
+            }
+
             override fun onPlayerError(error: PlaybackException) {
+                videoBuffering = false
                 playbackError = error.message ?: "Video playback failed."
             }
         }
@@ -2713,6 +2736,22 @@ private fun ChatVideoViewer(
                     },
                 )
 
+                if (videoBuffering && playbackError == null) {
+                    Text(
+                        "Buffering video…",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+
+                if (videoEnded) {
+                    TextButton(onClick = {
+                        videoPlayer.seekTo(0L)
+                        videoPlayer.play()
+                    }) {
+                        Text("Replay video")
+                    }
+                }
+
                 playbackError?.let {
                     Text(
                         it,
@@ -2720,7 +2759,9 @@ private fun ChatVideoViewer(
                     )
                     TextButton(onClick = {
                         playbackError = null
+                        videoBuffering = true
                         videoPlayer.prepare()
+                        videoPlayer.play()
                     }) {
                         Text("Retry")
                     }
