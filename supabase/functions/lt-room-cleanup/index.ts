@@ -70,6 +70,9 @@ Deno.serve(async (req: Request) => {
     }
     lockAcquired = true;
 
+    const { data: recovered, error: recoveryError } = await admin.rpc("lt_recover_orphaned_media");
+    if (recoveryError) throw recoveryError;
+
     let completedRooms = 0;
     let removedFiles = 0;
 
@@ -125,6 +128,7 @@ Deno.serve(async (req: Request) => {
 
     return new Response(JSON.stringify({
       success: true,
+      recovered_orphans: recovered,
       completed_rooms: completedRooms,
       removed_files: removedFiles,
     }), {
