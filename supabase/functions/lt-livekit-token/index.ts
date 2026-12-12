@@ -77,7 +77,7 @@ Deno.serve(async (req: Request) => {
 
     const membershipUrl = new URL(`${supabaseUrl}/rest/v1/lt_room_members`);
     membershipUrl.search = new URLSearchParams({
-      select: "room_id,user_id",
+      select: "room_id,user_id,voice_generation",
       room_id: `eq.${roomId}`,
       user_id: `eq.${user.id}`,
       is_active: "eq.true",
@@ -103,10 +103,22 @@ Deno.serve(async (req: Request) => {
     const profile = Array.isArray(profiles) ? profiles[0] : null;
     const displayName = String(profile?.display_name || profile?.username || "Metrolist Guest").slice(0, 40);
 
+    const generation = String(
+      memberships[0]?.voice_generation ?? ""
+    );
+
+    if (!/^[0-9a-f-]{36}$/i.test(generation)) {
+      return json({
+        error: "Voice membership is unavailable",
+      }, 503);
+    }
+
+    const participantIdentity = `${user.id}:${generation}`;
+
     const now = Math.floor(Date.now() / 1000);
     const token = await signLiveKitToken({
       iss: livekitApiKey,
-      sub: user.id,
+      sub: participantIdentity,
       name: displayName,
       nbf: now - 5,
       iat: now,
@@ -123,7 +135,7 @@ Deno.serve(async (req: Request) => {
 
     return json({ server_url: livekitUrl, participant_token: token, room_name: `metrolist-${roomId}` });
   } catch (error) {
-    console.error("lt-livekit-token error", error);
+    console.error("lt-livekit-token request failed");
     return json({ error: "Couldn't create voice-call credentials" }, 500);
   }
 });
