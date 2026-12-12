@@ -30,6 +30,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.PlaybackException
 import androidx.media3.ui.PlayerView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.material3.LinearProgressIndicator
 import android.media.AudioAttributes
 import android.media.MediaRecorder
@@ -227,6 +230,22 @@ internal fun MetrolistChatOverlay(
         voiceNoteId = null
         voiceNotePlaying = false
         runCatching { previous?.release() }
+    }
+
+    val chatLifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(chatLifecycleOwner, roomId) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                stopVoiceNotePlayback()
+            }
+        }
+
+        chatLifecycleOwner.lifecycle.addObserver(observer)
+
+        onDispose {
+            chatLifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     val scope = rememberCoroutineScope()
@@ -1519,7 +1538,19 @@ private fun ChatVideoViewer(
         }
     }
 
-    DisposableEffect(videoPlayer) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(videoPlayer, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE ||
+                event == Lifecycle.Event.ON_STOP
+            ) {
+                videoPlayer.pause()
+            }
+        }
+
+        lifecycleOwner.lifecycle.addObserver(observer)
+
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
                 playbackError = error.message ?: "Video playback failed."
@@ -1530,6 +1561,7 @@ private fun ChatVideoViewer(
         videoPlayer.prepare()
 
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             videoPlayer.removeListener(listener)
             videoPlayer.release()
         }
@@ -1570,6 +1602,9 @@ private fun ChatVideoViewer(
                     modifier = Modifier.fillMaxWidth().weight(1f),
                     update = { view ->
                         view.player = videoPlayer
+                    },
+                    onRelease = { view ->
+                        view.player = null
                     },
                 )
 
