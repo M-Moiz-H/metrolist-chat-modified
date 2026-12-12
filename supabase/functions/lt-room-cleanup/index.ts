@@ -41,8 +41,22 @@ Deno.serve(async (req: Request) => {
   }
 
   const { data: authData, error: authError } = await admin.auth.getUser(token);
-  if (authError || !authData.user) {
-    return new Response(JSON.stringify({ error: "A valid user session is required" }), {
+
+  let authorized = !authError && !!authData.user;
+
+  if (!authorized) {
+    const { data: schedulerAuthorized, error: schedulerError } =
+      await admin.rpc("lt_verify_cleanup_scheduler", {
+        p_token: token,
+      });
+
+    authorized = !schedulerError && schedulerAuthorized === true;
+  }
+
+  if (!authorized) {
+    return new Response(JSON.stringify({
+      error: "Unauthorized cleanup request",
+    }), {
       status: 401,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
@@ -102,13 +116,13 @@ Deno.serve(async (req: Request) => {
       await admin.rpc("lt_get_media_cleanup_batch");
     if (mediaError) throw mediaError;
 
-    const groups = new Map<string, { ids: number[]; paths: string[] }>();
+    const groups = new Map<string, { ids: string[]; paths: string[] }>();
     for (const item of media ?? []) {
       if (item.bucket_id !== "lt-room-media") {
         throw new Error("Unexpected media cleanup bucket");
       }
       const group = groups.get(item.bucket_id) ?? { ids: [], paths: [] };
-      group.ids.push(Number(item.id));
+      group.ids.push(String(item.id));
       group.paths.push(String(item.storage_path));
       groups.set(item.bucket_id, group);
     }
