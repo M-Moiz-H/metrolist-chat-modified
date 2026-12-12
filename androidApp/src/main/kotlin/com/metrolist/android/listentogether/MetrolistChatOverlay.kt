@@ -56,7 +56,6 @@ import androidx.compose.runtime.collectAsState
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.CancellationException
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -210,9 +209,19 @@ internal fun MetrolistChatOverlay(
     val activeRoomId = roomId
     val groupVoiceActive = callState.contains("Group voice connected") || callState.contains("Group voice reconnecting")
 
-    LaunchedEffect(callState) {
+    LaunchedEffect(callState, voiceCallManager) {
         callMuted = voiceCallManager?.isMuted() ?: false
-        if (groupVoiceActive || callJoining) {
+    }
+
+    LaunchedEffect(groupVoiceActive, callJoining, recording) {
+        if (groupVoiceActive || callJoining || recording) {
+            stopVoiceNotePlayback()
+        }
+    }
+
+    LaunchedEffect(messages, voiceNoteId) {
+        val selected = voiceNoteId
+        if (selected != null && messages.none { it.id == selected }) {
             stopVoiceNotePlayback()
         }
     }
