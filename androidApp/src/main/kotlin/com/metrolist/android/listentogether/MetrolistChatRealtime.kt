@@ -69,7 +69,9 @@ class MetrolistChatRealtime {
         fun scheduleReconnect(reason: String? = null) {
             if (closed.get() || !reconnectPending.compareAndSet(false, true)) return
             joined.set(false)
+            joinStartedAt.set(0L)
             heartbeatRef.set(null)
+            messageRefreshPending.set(false)
             currentSocket.getAndSet(null)?.cancel()
             onPresence(emptySet())
             if (reason != null) onError(reason)
@@ -184,11 +186,17 @@ class MetrolistChatRealtime {
                                         if (messageRefreshPending.compareAndSet(false, true)) {
                                             scheduler.schedule({
                                                 messageRefreshPending.set(false)
-                                                if (!closed.get()) onMessage.invoke()
+                                                if (!closed.get() &&
+                                                    joined.get() &&
+                                                    currentSocket.get() === webSocket
+                                                ) {
+                                                    onMessage.invoke()
+                                                }
                                             }, 300, TimeUnit.MILLISECONDS)
                                         }
                                     }
                                     "presence_state" -> {
+                                        if (!joined.get()) return@onSuccess
                                         val state = message.optJSONObject("payload") ?: JSONObject()
                                         online.clear()
                                         state.keys().forEach { key ->
@@ -205,6 +213,7 @@ class MetrolistChatRealtime {
                                         onPresence(online.keys.toSet())
                                     }
                                     "presence_diff" -> {
+                                        if (!joined.get()) return@onSuccess
                                         val payload = message.optJSONObject("payload") ?: JSONObject()
                                         val joins = payload.optJSONObject("joins") ?: JSONObject()
                                         val leaves = payload.optJSONObject("leaves") ?: JSONObject()
@@ -236,7 +245,7 @@ class MetrolistChatRealtime {
                         }
 
                         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                            if (currentSocket.get() === webSocket) scheduleReconnect(t.message ?: "Realtime connection lost; reconnecting…")
+                            if (currentSocket.get() === webSocket) scheduleReconnect("Realtime connection lost; reconnecting…")
                         }
 
                         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
@@ -249,7 +258,7 @@ class MetrolistChatRealtime {
                         socket.cancel()
                     }
                 } catch (error: Throwable) {
-                    scheduleReconnect(error.message ?: "Couldn't refresh chat connection.")
+                    scheduleReconnect("Couldn't refresh chat connection.")
                 }
             }
         }
@@ -264,7 +273,7 @@ class MetrolistChatRealtime {
                         currentSession.set(refreshed)
                         send("access_token", JSONObject().put("access_token", refreshed.accessToken))
                     }
-                }.onFailure { onError(it.message ?: "Chat session refresh failed.") }
+                }.onFailure { onError("Chat session refresh failed.") }
             }
         }, 45, 45, TimeUnit.SECONDS)
         scheduler.scheduleAtFixedRate({
@@ -297,8 +306,11 @@ class MetrolistChatRealtime {
 
         return Closeable {
             if (closed.compareAndSet(false, true)) {
+                joined.set(false)
+                heartbeatRef.set(null)
+                messageRefreshPending.set(false)
                 scheduler.shutdownNow()
-                currentSocket.getAndSet(null)?.close(1000, "Chat panel closed")
+                currentSocket.getAndSet(null)?.cancel()
             }
         }
     }
