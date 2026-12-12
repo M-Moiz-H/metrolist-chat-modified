@@ -997,8 +997,11 @@ internal fun MetrolistChatOverlay(
                                         if (giphyId != null) {
                                             if (externalGiphyUrl != null) {
                                                 AsyncImage(
-                                                    model = ImageRequest.Builder(context).data(externalGiphyUrl)
-                                                        .build(),
+                                                    model = remember(context, externalGiphyUrl) {
+                                                        ImageRequest.Builder(context)
+                                                            .data(externalGiphyUrl)
+                                                            .build()
+                                                    },
                                                     imageLoader = giphyImageLoader,
                                                     contentDescription = "GIPHY ${message.type}",
                                                     contentScale = ContentScale.Fit,
@@ -1754,8 +1757,11 @@ internal fun MetrolistChatOverlay(
                             items(giphyResults, key = { it.id }) { item ->
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     AsyncImage(
-                                        model = ImageRequest.Builder(context).data(item.previewUrl)
-                                            .build(),
+                                        model = remember(context, item.previewUrl) {
+                                            ImageRequest.Builder(context)
+                                                .data(item.previewUrl)
+                                                .build()
+                                        },
                                         imageLoader = giphyImageLoader,
                                         contentDescription = item.title,
                                         contentScale = ContentScale.Crop,

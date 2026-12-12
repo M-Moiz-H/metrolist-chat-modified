@@ -7,6 +7,7 @@
 
 package com.metrolist.android.utils
 
+import android.app.ActivityManager
 import android.content.Context
 import coil3.ImageLoader
 import coil3.annotation.ExperimentalCoilApi
@@ -32,7 +33,17 @@ import java.util.concurrent.TimeUnit
 fun createAppImageLoader(context: Context): ImageLoader {
     val appContext = context.applicationContext
     val maxImageCacheSize = Settings.shared.maxImageCacheSize
-    val memoryCacheRatio = 0.25
+    val activityManager =
+        appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+
+    val memoryCacheRatio =
+        if (activityManager?.isLowRamDevice == true) 0.10 else 0.20
+
+    val memoryCacheBytes =
+        (Runtime.getRuntime().maxMemory() * memoryCacheRatio)
+            .toLong()
+            .coerceAtMost(96L * 1024 * 1024)
+            .coerceAtLeast(1L)
     val okHttpClient =
         sharedOkHttpClient
             .newBuilder()
@@ -59,7 +70,7 @@ fun createAppImageLoader(context: Context): ImageLoader {
             }.memoryCache {
                 MemoryCache
                     .Builder()
-                    .maxSizeBytes((Runtime.getRuntime().maxMemory() * memoryCacheRatio).toLong())
+                    .maxSizeBytes(memoryCacheBytes)
                     .build()
             }.diskCache {
                 ResizableImageDiskCache(
