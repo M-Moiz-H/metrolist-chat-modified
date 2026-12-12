@@ -40,17 +40,17 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  const { data: authData, error: authError } = await admin.auth.getUser(token);
+  let authorized = false;
 
-  let authorized = !authError && !!authData.user;
-
-  if (!authorized) {
-    const { data: schedulerAuthorized, error: schedulerError } =
-      await admin.rpc("lt_verify_cleanup_scheduler", {
-        p_token: token,
-      });
-
-    authorized = !schedulerError && schedulerAuthorized === true;
+  if (/^[a-f0-9]{64}$/.test(token)) {
+    const { data, error } = await admin.rpc(
+      "lt_verify_cleanup_scheduler",
+      { p_token: token },
+    );
+    authorized = !error && data === true;
+  } else {
+    const { data, error } = await admin.auth.getUser(token);
+    authorized = !error && !!data.user;
   }
 
   if (!authorized) {
@@ -58,7 +58,10 @@ Deno.serve(async (req: Request) => {
       error: "Unauthorized cleanup request",
     }), {
       status: 401,
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
+      headers: {
+        ...corsHeaders,
+        "Content-Type": "application/json",
+      },
     });
   }
 
