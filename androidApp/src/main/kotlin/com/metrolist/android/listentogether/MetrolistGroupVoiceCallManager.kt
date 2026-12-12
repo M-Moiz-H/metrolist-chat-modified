@@ -9,7 +9,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -38,6 +37,8 @@ class MetrolistGroupVoiceCallManager(
     private var activeRoom: Room? = null
     private val eventScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var eventJob: Job? = null
+    private var foregroundJob: Job? = null
+    private var terminalRoom: Room? = null
     private val lifecycleMutex = Mutex()
     @Volatile private var joined = false
     @Volatile private var microphoneMuted = false
@@ -53,6 +54,9 @@ class MetrolistGroupVoiceCallManager(
 
         eventJob?.cancel()
         eventJob = null
+        foregroundJob?.cancel()
+        foregroundJob = null
+        terminalRoom = null
 
         if (previous != null) {
             runCatching { previous.disconnect() }
@@ -81,6 +85,26 @@ class MetrolistGroupVoiceCallManager(
 
                 val room = LiveKit.create(appContext)
                 activeRoom = room
+                terminalRoom = null
+
+                foregroundJob = eventScope.launch {
+                    MetrolistVoiceCallService.foregroundReady.first { !it }
+
+                    if (activeRoom === room && !closed) {
+                        terminalRoom = room
+                        joined = false
+                        microphoneMuted = false
+                        onState("Voice foreground service stopped")
+
+                        eventScope.launch {
+                            lifecycleMutex.withLock {
+                                if (activeRoom === room) {
+                                    disposeRoom()
+                                }
+                            }
+                        }
+                    }
+                }
 
                 eventJob = eventScope.launch {
                     room.events.collect { event ->
@@ -100,6 +124,7 @@ class MetrolistGroupVoiceCallManager(
                             }
 
                             is RoomEvent.Disconnected -> {
+                                terminalRoom = room
                                 joined = false
                                 microphoneMuted = false
                                 onState("Group voice call ended")
@@ -131,7 +156,18 @@ class MetrolistGroupVoiceCallManager(
                             }
 
                             is RoomEvent.FailedToConnect -> {
+                                terminalRoom = room
+                                joined = false
+                                microphoneMuted = false
                                 onState("Couldn't join group voice: connection failed")
+
+                                eventScope.launch {
+                                    lifecycleMutex.withLock {
+                                        if (activeRoom === room) {
+                                            disposeRoom()
+                                        }
+                                    }
+                                }
                             }
 
                             else -> Unit
@@ -143,8 +179,13 @@ class MetrolistGroupVoiceCallManager(
                     room.connect(credentials.first, credentials.second)
                 }
 
-                check(!closed && activeRoom === room) {
-                    "Voice call was closed."
+                check(
+                    !closed &&
+                    activeRoom === room &&
+                    terminalRoom !== room &&
+                    MetrolistVoiceCallService.foregroundReady.value
+                ) {
+                    "Voice connection is no longer available."
                 }
 
                 check(MetrolistVoiceCallService.foregroundReady.value) {
@@ -157,8 +198,13 @@ class MetrolistGroupVoiceCallManager(
                     "Microphone couldn't be published."
                 }
 
-                check(!closed && activeRoom === room) {
-                    "Voice call was closed."
+                check(
+                    !closed &&
+                    activeRoom === room &&
+                    terminalRoom !== room &&
+                    MetrolistVoiceCallService.foregroundReady.value
+                ) {
+                    "Voice connection is no longer available."
                 }
 
                 microphoneMuted = false
@@ -188,7 +234,9 @@ class MetrolistGroupVoiceCallManager(
                 val room = activeRoom
                 if (room != null) {
                     runCatching {
-                        room.localParticipant.setMicrophoneEnabled(false)
+                        withTimeout(5_000L) {
+                            room.localParticipant.setMicrophoneEnabled(false)
+                        }
                     }
                 }
                 disposeRoom()
@@ -209,11 +257,19 @@ class MetrolistGroupVoiceCallManager(
 
                 val room = checkNotNull(activeRoom)
 
-                check(room.localParticipant.setMicrophoneEnabled(!muted)) {
+                check(withTimeout(10_000L) {
+                    room.localParticipant.setMicrophoneEnabled(!muted)
+                }) {
                     "Couldn't change microphone state."
                 }
 
-                check(joined && !closed && activeRoom === room) {
+                check(
+                    joined &&
+                    !closed &&
+                    activeRoom === room &&
+                    terminalRoom !== room &&
+                    MetrolistVoiceCallService.foregroundReady.value
+                ) {
                     "Voice call is no longer connected."
                 }
 
