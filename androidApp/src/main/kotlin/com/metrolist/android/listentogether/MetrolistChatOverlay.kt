@@ -1151,6 +1151,32 @@ Text("Listen Together", style = MaterialTheme.typography.titleMedium, fontWeight
                             }
                         }
                     }
+                    messages.firstOrNull { it.isPinned }?.let { pinned ->
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                            ) {
+                                Text(
+                                    "📌 Pinned message",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                                Text(
+                                    "${pinned.senderName}: ${chatReplyPreview(pinned)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    maxLines = 2,
+                                )
+                            }
+                        }
+                    }
+
                     LazyColumn(
                         state = messageListState,
                         modifier = Modifier.fillMaxWidth().weight(1f),
@@ -1566,6 +1592,26 @@ Text("Listen Together", style = MaterialTheme.typography.titleMedium, fontWeight
                                                     }
                                             }
                                         }
+                                        if (message.isPinned) {
+                                            Text(
+                                                "📌 Pinned",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                            )
+                                        }
+
+                                        if (message.reactions.isNotEmpty()) {
+                                            Text(
+                                                message.reactions.entries.joinToString("  ") {
+                                                    val selected = if (it.key == message.ownReaction) "•" else ""
+                                                    "$selected${it.key} ${it.value}"
+                                                },
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.padding(vertical = 3.dp),
+                                            )
+                                        }
+
                                         if (message.editedAt != null) {
                                             Text("edited", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
@@ -1596,6 +1642,79 @@ Text("Listen Together", style = MaterialTheme.typography.titleMedium, fontWeight
                                                         replyingTo = message
                                                     },
                                                 ) { Text("Reply") }
+                                                Text(
+                                                    "React to message",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                                )
+
+                                                listOf(
+                                                    listOf("❤️", "😂", "👍"),
+                                                    listOf("🔥", "😮", "😢"),
+                                                ).forEach { emojis ->
+                                                    Row {
+                                                        emojis.forEach { emoji ->
+                                                            TextButton(
+                                                                enabled = !loading && !recording,
+                                                                onClick = {
+                                                                    menuOpen = false
+                                                                    loading = true
+                                                                    scope.launch {
+                                                                        try {
+                                                                            withContext(Dispatchers.IO) {
+                                                                                val fresh = chatAuth.refreshGuestSession(activeSession)
+                                                                                repository.setReaction(fresh, message, emoji)
+                                                                            }
+                                                                            refreshRequests.trySend(Unit)
+                                                                            error = null
+                                                                        } catch (e: CancellationException) {
+                                                                            throw e
+                                                                        } catch (e: Exception) {
+                                                                            error = "Couldn't update reaction. Please retry."
+                                                                        } finally {
+                                                                            loading = false
+                                                                        }
+                                                                    }
+                                                                },
+                                                            ) {
+                                                                Text(
+                                                                    if (message.ownReaction == emoji) "$emoji ✓" else emoji,
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                if (message.roomHostId == activeSession.userId) {
+                                                    TextButton(
+                                                        enabled = !loading && !recording,
+                                                        onClick = {
+                                                            menuOpen = false
+                                                            loading = true
+                                                            scope.launch {
+                                                                try {
+                                                                    withContext(Dispatchers.IO) {
+                                                                        val fresh = chatAuth.refreshGuestSession(activeSession)
+                                                                        repository.setPinnedMessage(fresh, message)
+                                                                    }
+                                                                    refreshRequests.trySend(Unit)
+                                                                    error = null
+                                                                } catch (e: CancellationException) {
+                                                                    throw e
+                                                                } catch (e: Exception) {
+                                                                    error = "Couldn't update pinned message. Please retry."
+                                                                } finally {
+                                                                    loading = false
+                                                                }
+                                                            }
+                                                        },
+                                                    ) {
+                                                        Text(
+                                                            if (message.isPinned) "Unpin message" else "📌 Pin message",
+                                                        )
+                                                    }
+                                                }
+
                                                 if (own && message.type == "text") {
                                                     TextButton(
                                                         enabled = !loading,

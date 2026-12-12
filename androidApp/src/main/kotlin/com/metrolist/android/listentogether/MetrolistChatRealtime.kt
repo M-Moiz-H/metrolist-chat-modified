@@ -186,7 +186,7 @@ class MetrolistChatRealtime {
                                     "postgres_changes", "broadcast" -> {
                                         if (!joined.get()) return@onSuccess
                                         if (message.optString("event") == "broadcast" &&
-                                            message.optJSONObject("payload")?.optString("event") != "lt_message_deleted"
+                                            message.optJSONObject("payload")?.optString("event") !in setOf("lt_message_deleted", "lt_metadata_changed")
                                         ) return@onSuccess
                                         if (messageRefreshPending.compareAndSet(false, true)) {
                                             scheduler.schedule({
