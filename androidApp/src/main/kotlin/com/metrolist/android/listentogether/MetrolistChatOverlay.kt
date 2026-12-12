@@ -212,6 +212,39 @@ internal fun MetrolistChatOverlay(
         }
     }
     var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
+
+    val recordedAmplitudes = remember(roomId) {
+        ArrayList<Int>(18000)
+    }
+
+    var liveWaveform by remember(roomId) {
+        mutableStateOf<List<Int>>(emptyList())
+    }
+
+    LaunchedEffect(recording, recorder) {
+        val source = recorder
+        if (recording && source != null) {
+            while (recording && recorder === source) {
+                delay(100L)
+                if (!recording || recorder !== source) break
+
+                val amplitude = runCatching {
+                    source.maxAmplitude
+                }.getOrNull()
+
+                if (amplitude != null && recordedAmplitudes.size < 18000) {
+                    val normalized = (
+                        kotlin.math.sqrt(
+                            amplitude.coerceIn(0, 32767) / 32767.0
+                        ) * 100
+                    ).toInt().coerceIn(0, 100)
+
+                    recordedAmplitudes.add(normalized)
+                    liveWaveform = recordedAmplitudes.takeLast(40)
+                }
+            }
+        }
+    }
     var recordingFile by remember(roomId) {
         mutableStateOf<File?>(null)
     }
@@ -561,6 +594,8 @@ internal fun MetrolistChatOverlay(
 
             recorder = mediaRecorder
             recordingFile = file
+            recordedAmplitudes.clear()
+            liveWaveform = emptyList()
             recordingStartedAt = SystemClock.elapsedRealtime()
             recordingSeconds = 0L
             recording = true
@@ -573,6 +608,8 @@ internal fun MetrolistChatOverlay(
     }
 
     fun cancelVoiceRecording() {
+        recordedAmplitudes.clear()
+        liveWaveform = emptyList()
         runCatching { recorder?.stop() }
         runCatching { recorder?.release() }
         recorder = null
@@ -587,6 +624,9 @@ internal fun MetrolistChatOverlay(
         val current = recorder
         val file = recordingFile
         val alreadyFinalized = recordingReady
+        val waveform = compactChatWaveform(recordedAmplitudes)
+        recordedAmplitudes.clear()
+        liveWaveform = emptyList()
         recordingReady = false
         recorder = null
         recordingFile = null
@@ -624,6 +664,7 @@ internal fun MetrolistChatOverlay(
                         "audio/mp4",
                         "voice",
                         "m4a",
+                        waveform = waveform,
                         onProgress = { uploadProgress.set(it) },
                         uploadControl = control,
                         replyToId = replyId,
@@ -1253,6 +1294,21 @@ internal fun MetrolistChatOverlay(
                                                             },
                                                         )
                                                     }
+                                                    if (message.waveform.isNotEmpty()) {
+                                                        ChatVoiceWaveform(
+                                                            samples = message.waveform,
+                                                            progress = if (
+                                                                selected && voiceDurationMs > 0
+                                                            ) {
+                                                                voicePositionMs.toFloat() /
+                                                                    voiceDurationMs.toFloat()
+                                                            } else 0f,
+                                                            modifier = Modifier
+                                                                .widthIn(max = 220.dp)
+                                                                .fillMaxWidth()
+                                                                .height(32.dp),
+                                                        )
+                                                    }
                                                     if (selected && voiceNotePlaying && voiceDurationMs > 0) {
                                                         Slider(
                                                             value = voicePositionMs.toFloat().coerceIn(
@@ -1740,6 +1796,34 @@ internal fun MetrolistChatOverlay(
                                 },
                             ) {
                                 Text("Cancel upload")
+                            }
+                        }
+                    }
+                    if (recording && liveWaveform.isNotEmpty()) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(
+                                    horizontal = 12.dp,
+                                    vertical = 6.dp,
+                                ),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    "●",
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                                ChatVoiceWaveform(
+                                    samples = liveWaveform,
+                                    progress = 1f,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(30.dp),
+                                )
                             }
                         }
                     }
@@ -2395,3 +2479,67 @@ private fun chatReplyPreview(message: MetrolistChatMessage): String =
         "sticker" -> "Sticker"
         else -> message.body.orEmpty().take(160)
     }
+
+
+private fun compactChatWaveform(
+    samples: List<Int>,
+): List<Int> {
+    if (samples.isEmpty()) return emptyList()
+
+    val count = minOf(samples.size, 64)
+
+    return List(count) { index ->
+        val start = index * samples.size / count
+        val end = (index + 1) * samples.size / count
+
+        var peak = 0
+        for (position in start until end) {
+            peak = maxOf(peak, samples[position])
+        }
+
+        peak.coerceIn(0, 100)
+    }
+}
+
+@Composable
+private fun ChatVoiceWaveform(
+    samples: List<Int>,
+    progress: Float,
+    modifier: Modifier = Modifier,
+) {
+    if (samples.isEmpty()) return
+
+    val playedColor = MaterialTheme.colorScheme.primary
+    val remainingColor = MaterialTheme.colorScheme.onSurfaceVariant
+        .copy(alpha = 0.35f)
+
+    Canvas(
+        modifier = modifier.semantics {
+            contentDescription = "Voice note waveform"
+        },
+    ) {
+        val step = size.width / samples.size
+        val barWidth = (step * 0.52f).coerceAtLeast(0.5f)
+        val center = size.height / 2f
+        val fraction = progress.coerceIn(0f, 1f)
+
+        samples.forEachIndexed { index, sample ->
+            val height = (
+                size.height * sample.coerceIn(0, 100) / 100f
+            ).coerceAtLeast(2.dp.toPx())
+                .coerceAtMost(size.height)
+
+            val x = step * (index + 0.5f)
+
+            drawLine(
+                color = if (
+                    (index + 0.5f) / samples.size <= fraction
+                ) playedColor else remainingColor,
+                start = Offset(x, center - height / 2f),
+                end = Offset(x, center + height / 2f),
+                strokeWidth = barWidth,
+                cap = StrokeCap.Round,
+            )
+        }
+    }
+}

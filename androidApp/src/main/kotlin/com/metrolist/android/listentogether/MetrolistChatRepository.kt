@@ -22,6 +22,7 @@ data class MetrolistChatMessage(
     val storagePath: String? = null,
     val mediaType: String? = null,
     val replyToId: String? = null,
+    val waveform: List<Int> = emptyList(),
 )
 
 internal class ChatUploadControl {
@@ -208,6 +209,13 @@ class MetrolistChatRepository {
                         .takeUnless { it.isBlank() || it.equals("null", ignoreCase = true) },
                     storagePath = row.optString("storage_path").takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) },
                     mediaType = row.optJSONObject("media_metadata")?.optString("mime_type")?.takeIf(String::isNotBlank),
+                    waveform = row.optJSONObject("media_metadata")
+                        ?.optJSONArray("waveform")
+                        ?.let { samples ->
+                            List(minOf(samples.length(), 64)) { index ->
+                                samples.optInt(index, 0).coerceIn(0, 100)
+                            }
+                        }.orEmpty(),
                 ))
             }
         }.reversed()
@@ -361,6 +369,7 @@ class MetrolistChatRepository {
         onProgress: (Int) -> Unit = {},
         uploadControl: ChatUploadControl? = null,
         replyToId: String? = null,
+        waveform: List<Int> = emptyList(),
     ) {
         require(messageType in setOf("image", "video", "voice", "gif", "sticker"))
         require(file.isFile && file.length() in 1..(50L * 1024 * 1024)) {
@@ -465,11 +474,22 @@ class MetrolistChatRepository {
             throw e
         }
 
+        val metadata = JSONObject()
+            .put("mime_type", mimeType)
+            .put("size_bytes", size)
+
+        if (messageType == "voice" && waveform.isNotEmpty()) {
+            metadata.put(
+                "waveform",
+                JSONArray(waveform.take(64).map { it.coerceIn(0, 100) }),
+            )
+        }
+
         val row = JSONArray().put(JSONObject()
             .put("room_id", roomId).put("sender_id", session.userId)
             .put("message_type", messageType).put("storage_path", path)
             .put("reply_to_id", replyToId ?: JSONObject.NULL)
-            .put("media_metadata", JSONObject().put("mime_type", mimeType).put("size_bytes", size)))
+            .put("media_metadata", metadata))
         try {
             request(session, "/rest/v1/lt_messages", "POST", row.toString(), prefer = "return=minimal")
         } catch (error: ChatHttpException) {
