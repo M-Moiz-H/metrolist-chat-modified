@@ -16,6 +16,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.flow.first
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -67,6 +69,10 @@ class MetrolistGroupVoiceCallManager(
             onState("Preparing group voice call…")
 
             try {
+                withTimeout(8_000L) {
+                    MetrolistVoiceCallService.foregroundReady.first { it }
+                }
+
                 val credentials = withContext(Dispatchers.IO) {
                     fetchCredentials()
                 }
@@ -97,6 +103,14 @@ class MetrolistGroupVoiceCallManager(
                                 joined = false
                                 microphoneMuted = false
                                 onState("Group voice call ended")
+
+                                eventScope.launch {
+                                    lifecycleMutex.withLock {
+                                        if (activeRoom === room) {
+                                            disposeRoom()
+                                        }
+                                    }
+                                }
                             }
 
                             is RoomEvent.Reconnecting -> {
@@ -125,13 +139,21 @@ class MetrolistGroupVoiceCallManager(
                     }
                 }
 
-                room.connect(credentials.first, credentials.second)
+                withTimeout(30_000L) {
+                    room.connect(credentials.first, credentials.second)
+                }
 
                 check(!closed && activeRoom === room) {
                     "Voice call was closed."
                 }
 
-                check(room.localParticipant.setMicrophoneEnabled(true)) {
+                check(MetrolistVoiceCallService.foregroundReady.value) {
+                    "Voice foreground service is unavailable."
+                }
+
+                check(withTimeout(15_000L) {
+                    room.localParticipant.setMicrophoneEnabled(true)
+                }) {
                     "Microphone couldn't be published."
                 }
 
@@ -151,8 +173,8 @@ class MetrolistGroupVoiceCallManager(
                     disposeRoom()
                 }
 
-                if (!closed && error !is CancellationException) {
-                    onState("Couldn't join group voice: connection failed")
+                if (!closed) {
+                    onState("Couldn't join group voice: connection interrupted")
                 }
 
                 throw error
@@ -216,8 +238,14 @@ class MetrolistGroupVoiceCallManager(
         client.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                val message = runCatching { JSONObject(body).optString("error") }.getOrNull()
-                error(message?.takeIf { it.isNotBlank() } ?: "LiveKit token request failed (${response.code}).")
+                error(
+                    when (response.code) {
+                        401 -> "Voice session expired."
+                        403 -> "Voice room access denied."
+                        429 -> "Too many voice connection requests."
+                        else -> "Voice credentials unavailable."
+                    }
+                )
             }
             val json = JSONObject(body)
             return json.getString("server_url") to json.getString("participant_token")

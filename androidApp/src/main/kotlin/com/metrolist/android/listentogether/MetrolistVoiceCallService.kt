@@ -17,6 +17,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.metrolist.android.R
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /** Keeps the app process in a microphone foreground-service state during an active voice call. */
 class MetrolistVoiceCallService : Service() {
@@ -71,7 +73,13 @@ class MetrolistVoiceCallService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        _foregroundReady.value = true
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        _foregroundReady.value = false
+        super.onDestroy()
     }
 
     private fun buildNotification(): Notification {
@@ -94,6 +102,9 @@ class MetrolistVoiceCallService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        private val _foregroundReady = MutableStateFlow(false)
+        val foregroundReady = _foregroundReady.asStateFlow()
+
         private const val CHANNEL_ID = "metrolist_listen_together_calls"
         private const val NOTIFICATION_ID = 7412
         private const val ACTION_START = "com.metrolist.android.listentogether.CALL_START"
@@ -105,6 +116,7 @@ class MetrolistVoiceCallService : Service() {
         }
 
         fun stop(context: Context) {
+            _foregroundReady.value = false
             context.stopService(Intent(context, MetrolistVoiceCallService::class.java))
         }
     }

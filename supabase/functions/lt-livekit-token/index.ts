@@ -85,11 +85,9 @@ Deno.serve(async (req: Request) => {
     }).toString();
     const membershipResponse = await fetch(membershipUrl, { headers });
     if (!membershipResponse.ok) {
-      const membershipError = await membershipResponse.text();
       console.error(
         "lt-livekit-token membership lookup failed",
         membershipResponse.status,
-        membershipError,
       );
       return json({ error: "Couldn't verify room membership" }, 403);
     }

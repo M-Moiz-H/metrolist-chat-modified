@@ -131,6 +131,14 @@ internal class MetrolistChatRoomLifecycle(
                 )
                 Room(id, code, userId, session)
             }
+            if (!manager.isInRoom.value ||
+                manager.roomState.value?.roomCode != registered.code ||
+                manager.userId.value != registered.listenTogetherUserId
+            ) {
+                pendingLeaves[registered.id] = registered
+                return
+            }
+
             pendingLeaves.remove(registered.id)
             _room.value = registered
             lastHeartbeatAt = null
