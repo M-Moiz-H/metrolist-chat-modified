@@ -152,6 +152,13 @@ internal fun MetrolistChatOverlay(
             ))
         }.build()
     }
+    DisposableEffect(giphyImageLoader) {
+        onDispose {
+            giphyImageLoader.shutdown()
+            giphyNetworkClient.dispatcher.cancelAll()
+            giphyNetworkClient.connectionPool.evictAll()
+        }
+    }
     val scope = rememberCoroutineScope()
     val chatAuth = remember(context) { MetrolistChatAuth(context) }
     val realtime = remember { MetrolistChatRealtime() }
@@ -264,7 +271,12 @@ internal fun MetrolistChatOverlay(
             activeSession == null || activeRoomId == null
         ) return
 
-        val file = File.createTempFile("lt-voice-", ".m4a", context.cacheDir)
+        val file = try {
+            File.createTempFile("lt-voice-", ".m4a", context.cacheDir)
+        } catch (e: Exception) {
+            error = "Couldn't create recording file."
+            return
+        }
         var pendingRecorder: MediaRecorder? = null
 
         try {
@@ -281,6 +293,7 @@ internal fun MetrolistChatOverlay(
             mediaRecorder.setAudioEncodingBitRate(64_000)
             mediaRecorder.setAudioSamplingRate(44_100)
             mediaRecorder.setOutputFile(file.absolutePath)
+            mediaRecorder.setMaxFileSize(49L * 1024 * 1024)
             mediaRecorder.prepare()
             mediaRecorder.start()
 
@@ -388,6 +401,7 @@ internal fun MetrolistChatOverlay(
     }
 
     fun uploadPickedMedia(uri: Uri, expectedType: String) {
+        if (loading || recording || !open) return
         val current = activeSession ?: return
         val currentRoom = activeRoomId ?: return
         scope.launch {
@@ -787,7 +801,7 @@ internal fun MetrolistChatOverlay(
                             }
                         }
                     }
-                    if (showAttachments) {
+                    if (showAttachments && !recording) {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(18.dp),
@@ -847,7 +861,7 @@ internal fun MetrolistChatOverlay(
                             Text("＋", style = MaterialTheme.typography.headlineSmall)
                         }
                         IconButton(
-                            enabled = !loading,
+                            enabled = !loading && !recording,
                             onClick = { showStickers = !showStickers; showAttachments = false },
                         ) {
                             Text("☺", style = MaterialTheme.typography.headlineSmall)
