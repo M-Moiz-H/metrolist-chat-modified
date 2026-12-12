@@ -163,11 +163,28 @@ class MetrolistChatRepository {
     fun fetchMessages(
         session: MetrolistChatAuth.GuestSession,
         roomId: String,
+        before: MetrolistChatMessage? = null,
+        limit: Int = 100,
     ): List<MetrolistChatMessage> {
+        require(limit in 1..100)
         val encodedRoom = URLEncoder.encode(roomId, Charsets.UTF_8.name())
+
+        val cursor = before?.let { message ->
+            require(message.roomId == roomId)
+            require(message.id.matches(Regex("[0-9a-fA-F-]{36}")))
+            val timestamp = message.createdAt
+            require(timestamp.isNotBlank())
+
+            val filter = "(created_at.lt.$timestamp,and(created_at.eq.$timestamp,id.lt.${message.id}))"
+
+            "&or=" + URLEncoder.encode(
+                filter,
+                Charsets.UTF_8.name(),
+            )
+        }.orEmpty()
         val raw = request(
             session,
-            "/rest/v1/lt_messages?select=id,room_id,sender_id,message_type,body,storage_path,media_metadata,created_at,edited_at&room_id=eq.$encodedRoom&order=created_at.desc&limit=100",
+            "/rest/v1/lt_messages?select=id,room_id,sender_id,message_type,body,storage_path,media_metadata,created_at,edited_at&room_id=eq.$encodedRoom&order=created_at.desc,id.desc&limit=$limit$cursor",
             "GET",
         )
         val rows = JSONArray(raw)
