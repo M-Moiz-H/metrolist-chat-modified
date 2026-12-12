@@ -1415,29 +1415,14 @@ internal fun MetrolistChatOverlay(
                         }
                         IconButton(
                             modifier = Modifier.semantics {
-                                contentDescription = "Open emoji panel"
+                                contentDescription = "Open emoji, GIF and sticker panel"
                             },
                             enabled = !loading && !recording,
                             onClick = { showStickers = !showStickers; showAttachments = false },
                         ) {
                             ChatComposerIcon("sticker")
                         }
-                        TextButton(
-                            enabled = !loading && !recording,
-                            onClick = {
-                                giphyStickersMode = false
-                                giphyResults = emptyList()
-                                showGiphySearch = true
-                            },
-                        ) { Text("GIF") }
-                        TextButton(
-                            enabled = !loading && !recording,
-                            onClick = {
-                                giphyStickersMode = true
-                                giphyResults = emptyList()
-                                showGiphySearch = true
-                            },
-                        ) { Text("Stickers") }
+
                     }
                     if (recordingReady) {
                         Surface(
@@ -1503,6 +1488,37 @@ internal fun MetrolistChatOverlay(
                     }
                     if (showStickers && !recording) {
                         Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "Emoji",
+                                color = MaterialTheme.colorScheme.primary,
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            TextButton(
+                                enabled = !loading,
+                                onClick = {
+                                    showStickers = false
+                                    giphyStickersMode = false
+                                    giphyQuery = "reaction"
+                                    giphyResults = emptyList()
+                                    showGiphySearch = true
+                                },
+                            ) { Text("GIFs") }
+                            TextButton(
+                                enabled = !loading,
+                                onClick = {
+                                    showStickers = false
+                                    giphyStickersMode = true
+                                    giphyQuery = "cute"
+                                    giphyResults = emptyList()
+                                    showGiphySearch = true
+                                },
+                            ) { Text("Stickers") }
+                        }
+                        Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
@@ -1535,10 +1551,21 @@ internal fun MetrolistChatOverlay(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        voicePanelExpanded = !voicePanelExpanded
+                                    }
+                                    .heightIn(min = 44.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text("●", color = MaterialTheme.colorScheme.primary)
+                                Text(
+                                    "●",
+                                    color = if (groupVoiceActive)
+                                        MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                                 Text(
                                     "Group voice",
                                     style = MaterialTheme.typography.titleSmall,
@@ -1556,17 +1583,7 @@ internal fun MetrolistChatOverlay(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            TextButton(
-                                onClick = {
-                                    voicePanelExpanded = !voicePanelExpanded
-                                },
-                            ) {
-                                Text(
-                                    if (voicePanelExpanded || groupVoiceActive || callJoining)
-                                        "Voice controls"
-                                    else "Show voice controls"
-                                )
-                            }
+
                             if (voicePanelExpanded || groupVoiceActive || callJoining) {
                             Text(
                                 callState,
