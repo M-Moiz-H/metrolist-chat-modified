@@ -23,6 +23,59 @@ data class MetrolistChatMessage(
     val mediaType: String? = null,
 )
 
+internal class ChatUploadControl {
+    private val lock = Any()
+    private var activeCall: okhttp3.Call? = null
+    private var cancelled = false
+    private var finalizing = false
+
+    fun cancel(): Boolean = synchronized(lock) {
+        if (finalizing) {
+            false
+        } else {
+            cancelled = true
+            activeCall?.cancel()
+            true
+        }
+    }
+
+    fun checkActive() = synchronized(lock) {
+        if (cancelled) {
+            throw kotlinx.coroutines.CancellationException(
+                "Upload cancelled"
+            )
+        }
+    }
+
+    fun attach(call: okhttp3.Call) = synchronized(lock) {
+        if (cancelled) {
+            call.cancel()
+            throw kotlinx.coroutines.CancellationException(
+                "Upload cancelled"
+            )
+        }
+        activeCall = call
+    }
+
+    fun detach() = synchronized(lock) {
+        activeCall = null
+    }
+
+    fun beginFinalizing() = synchronized(lock) {
+        if (cancelled) {
+            throw kotlinx.coroutines.CancellationException(
+                "Upload cancelled"
+            )
+        }
+        finalizing = true
+        activeCall = null
+    }
+
+    fun isCancelled(): Boolean = synchronized(lock) {
+        cancelled
+    }
+}
+
 class MetrolistChatRepository {
     private val client = OkHttpClient.Builder()
         .callTimeout(15, TimeUnit.SECONDS)
@@ -229,7 +282,7 @@ class MetrolistChatRepository {
     }
 
     /** Uploads a private room attachment, then inserts its message row for cleanup tracking. */
-    fun uploadMedia(
+    internal fun uploadMedia(
         session: MetrolistChatAuth.GuestSession,
         roomId: String,
         file: java.io.File,
@@ -237,6 +290,7 @@ class MetrolistChatRepository {
         messageType: String,
         extension: String,
         onProgress: (Int) -> Unit = {},
+        uploadControl: ChatUploadControl? = null,
     ) {
         require(messageType in setOf("image", "video", "voice", "gif", "sticker"))
         require(file.isFile && file.length() in 1..(50L * 1024 * 1024)) {
@@ -244,6 +298,8 @@ class MetrolistChatRepository {
         }
         require(roomId.matches(Regex("[0-9a-fA-F-]{36}"))) { "Invalid room ID for media upload." }
         require(extension.matches(Regex("[A-Za-z0-9]{1,10}"))) { "Invalid media file extension." }
+
+        uploadControl?.checkActive()
 
         val size = file.length()
         val path = "$roomId/${session.userId}/${java.util.UUID.randomUUID()}.$extension"
@@ -285,7 +341,11 @@ class MetrolistChatRepository {
             })
             .build()
 
-        uploadClient.newCall(upload).execute().use { response ->
+        val uploadCall = uploadClient.newCall(upload)
+        uploadControl?.attach(uploadCall)
+
+        try {
+            uploadCall.execute().use { response ->
             if (!response.isSuccessful) {
                 val detail = response.body?.string().orEmpty()
                 throw IllegalStateException(
@@ -298,6 +358,41 @@ class MetrolistChatRepository {
                         }.getOrNull().orEmpty().ifBlank { detail.take(300) },
                 )
             }
+        }
+
+        } catch (e: Exception) {
+            if (uploadControl?.isCancelled() == true) {
+                val delete = Request.Builder()
+                    .url("$SUPABASE_URL/storage/v1/object/lt-room-media/$encodedPath")
+                    .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+                    .header("Authorization", "Bearer ${session.accessToken}")
+                    .delete()
+                    .build()
+                runCatching {
+                    client.newCall(delete).execute().close()
+                }
+                throw kotlinx.coroutines.CancellationException(
+                    "Upload cancelled"
+                )
+            }
+            throw e
+        } finally {
+            uploadControl?.detach()
+        }
+
+        try {
+            uploadControl?.beginFinalizing()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            val delete = Request.Builder()
+                .url("$SUPABASE_URL/storage/v1/object/lt-room-media/$encodedPath")
+                .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+                .header("Authorization", "Bearer ${session.accessToken}")
+                .delete()
+                .build()
+            runCatching {
+                client.newCall(delete).execute().close()
+            }
+            throw e
         }
 
         val row = JSONArray().put(JSONObject()
