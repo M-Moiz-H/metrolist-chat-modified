@@ -75,6 +75,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.clickable
 import androidx.compose.ui.layout.ContentScale
 import coil3.ImageLoader
 import coil3.compose.AsyncImage
@@ -138,6 +139,14 @@ internal fun MetrolistChatOverlay(
     var visibleUploadProgress by remember(roomId) {
         mutableStateOf(-1)
     }
+    var selectedImage by remember(roomId) {
+        mutableStateOf<Triple<String, String, Boolean>?>(null)
+    }
+
+    LaunchedEffect(open) {
+        if (!open) selectedImage = null
+    }
+
     var selectedVideo by remember(roomId) {
         mutableStateOf<Pair<String, String>?>(null)
     }
@@ -264,6 +273,15 @@ internal fun MetrolistChatOverlay(
         if (groupVoiceActive || callJoining || recording) {
             selectedVideo = null
             stopVoiceNotePlayback()
+        }
+    }
+
+    LaunchedEffect(messages, selectedImage) {
+        val selected = selectedImage
+        if (selected != null &&
+            messages.none { it.id == selected.first }
+        ) {
+            selectedImage = null
         }
     }
 
@@ -799,7 +817,14 @@ internal fun MetrolistChatOverlay(
                                                     imageLoader = giphyImageLoader,
                                                     contentDescription = "GIPHY ${message.type}",
                                                     contentScale = ContentScale.Fit,
-                                                    modifier = Modifier.fillMaxWidth().height(180.dp),
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(180.dp)
+                                                        .clickable {
+                                                            externalGiphyUrl?.let { url ->
+                                                                selectedImage = Triple(message.id, url, true)
+                                                            }
+                                                        },
                                                 )
                                             } else {
                                                 Text(when {
@@ -901,8 +926,15 @@ internal fun MetrolistChatOverlay(
                                                     AsyncImage(
                                                         model = mediaUrl,
                                                         contentDescription = "Chat ${message.type} attachment",
-                                                        contentScale = ContentScale.Crop,
-                                                        modifier = Modifier.fillMaxWidth().height(180.dp),
+                                                        contentScale = ContentScale.Fit,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .height(180.dp)
+                                                            .clickable {
+                                                                mediaUrl?.let { url ->
+                                                                    selectedImage = Triple(message.id, url, false)
+                                                                }
+                                                            },
                                                     )
                                                 message.type == "video" ->
                                                     TextButton(
@@ -1352,6 +1384,69 @@ internal fun MetrolistChatOverlay(
                 }
             },
         )
+    }
+
+    if (open && selectedImage != null) {
+        selectedImage?.let { selected ->
+            Dialog(
+                onDismissRequest = { selectedImage = null },
+                properties = DialogProperties(
+                    usePlatformDefaultWidth = false
+                ),
+            ) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = androidx.compose.ui.graphics.Color.Black,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(16.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                "Media preview",
+                                color = androidx.compose.ui.graphics.Color.White,
+                            )
+                            TextButton(
+                                onClick = { selectedImage = null }
+                            ) {
+                                Text("Close")
+                            }
+                        }
+
+                        val imageModifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+
+                        if (selected.third) {
+                            AsyncImage(
+                                model = selected.second,
+                                imageLoader = giphyImageLoader,
+                                contentDescription = "Full-screen GIPHY media",
+                                contentScale = ContentScale.Fit,
+                                modifier = imageModifier,
+                            )
+                            Text(
+                                "Powered By GIPHY",
+                                color = androidx.compose.ui.graphics.Color.White,
+                            )
+                        } else {
+                            AsyncImage(
+                                model = selected.second,
+                                contentDescription = "Full-screen attachment",
+                                contentScale = ContentScale.Fit,
+                                modifier = imageModifier,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if (open && selectedVideo != null &&
