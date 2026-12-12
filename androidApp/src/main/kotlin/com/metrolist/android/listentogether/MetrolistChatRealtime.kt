@@ -30,6 +30,7 @@ class MetrolistChatRealtime {
         onMessage: () -> Unit,
         onPresence: (Set<String>) -> Unit,
         onError: (String) -> Unit,
+        onConnectionState: (String) -> Unit = {},
     ): Closeable {
         val topic = "realtime:lt-room:$roomId"
         val refs = AtomicInteger(1)
@@ -69,6 +70,7 @@ class MetrolistChatRealtime {
         fun scheduleReconnect(reason: String? = null) {
             if (closed.get() || !reconnectPending.compareAndSet(false, true)) return
             joined.set(false)
+            onConnectionState("Reconnecting")
             joinStartedAt.set(0L)
             heartbeatRef.set(null)
             messageRefreshPending.set(false)
@@ -86,6 +88,7 @@ class MetrolistChatRealtime {
         connect = connectBlock@{
             if (!closed.get()) {
                 reconnectPending.set(false)
+                onConnectionState("Connecting")
                 currentSocket.getAndSet(null)?.cancel()
                 try {
                     currentSession.set(refreshSession())
@@ -164,10 +167,12 @@ class MetrolistChatRealtime {
                                             if (retryable) {
                                                 scheduleReconnect(error)
                                             } else {
+                                                onConnectionState("Connection rejected")
                                                 onError(error)
                                             }
                                         } else if (payload?.optString("status") == "ok" && message.optString("ref") == joinRef.get()) {
                                             joined.set(true)
+                                            onConnectionState("Connected")
                                             joinStartedAt.set(0L)
                                             retrySeconds.set(1L)
                                             onMessage.invoke()
@@ -181,7 +186,7 @@ class MetrolistChatRealtime {
                                     "postgres_changes", "broadcast" -> {
                                         if (!joined.get()) return@onSuccess
                                         if (message.optString("event") == "broadcast" &&
-                                            message.optJSONObject("payload")?.optString("event") != "lt_message_deleted"
+                                            message.optJSONObject("payload")?.optString("event") !in setOf("lt_message_deleted", "lt_metadata_changed")
                                         ) return@onSuccess
                                         if (messageRefreshPending.compareAndSet(false, true)) {
                                             scheduler.schedule({

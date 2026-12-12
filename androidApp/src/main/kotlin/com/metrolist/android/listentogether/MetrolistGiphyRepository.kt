@@ -27,11 +27,13 @@ class MetrolistGiphyRepository {
 
     fun search(apiKey: String, query: String, stickers: Boolean): List<MetrolistGiphyItem> {
         require(apiKey.isNotBlank()) { "Add your GIPHY API key first." }
-        require(query.isNotBlank() && query.length <= 50) { "Search must be 1–50 characters." }
-        val endpoint = if (stickers) "https://api.giphy.com/v1/stickers/search" else "https://api.giphy.com/v1/gifs/search"
+        require(query.length <= 50) { "Search must be at most 50 characters." }
+        val kind = if (stickers) "stickers" else "gifs"
+        val operation = if (query.isBlank()) "trending" else "search"
+        val endpoint = "https://api.giphy.com/v1/$kind/$operation"
         val url = endpoint.toHttpUrl().newBuilder()
             .addQueryParameter("api_key", apiKey.trim())
-            .addQueryParameter("q", query)
+            .apply { if (query.isNotBlank()) addQueryParameter("q", query.trim()) }
             .addQueryParameter("limit", "24")
             .addQueryParameter("rating", "g")
             .build()

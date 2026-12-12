@@ -14,6 +14,8 @@ import androidx.media3.exoplayer.audio.AudioTrackAudioOutput
 import androidx.media3.exoplayer.audio.ForwardingAudioOutput
 import androidx.media3.exoplayer.audio.ForwardingAudioOutputProvider
 
+import java.util.concurrent.atomic.AtomicReference
+
 internal class AudioPositionDiagnostics {
     @Volatile var details: Map<String, String> = emptyMap()
         private set
@@ -39,6 +41,9 @@ internal class AudioPositionDiagnostics {
                 val platformOutput = super.getAudioOutput(config)
                 val track = (platformOutput as? AudioTrackAudioOutput)?.audioTrack ?: return platformOutput
                 audioTrack = track
+                val routeId = AtomicReference(
+                    runCatching { track.routedDevice?.id }.getOrNull(),
+                )
                 val diagnosticOutput =
                     onOutputEvent?.let { DiagnosticAudioOutput(platformOutput, config, it, onOutputSignal = onOutputSignal) }
                         ?: platformOutput
@@ -48,7 +53,7 @@ internal class AudioPositionDiagnostics {
                             diagnosticOutput,
                             Util.getPcmFrameSize(config.encoding, track.channelCount),
                             track::getTimestamp,
-                            { track.routedDevice?.id },
+                            routeId::get,
                         )
                     } else {
                         diagnosticOutput
@@ -63,7 +68,9 @@ internal class AudioPositionDiagnostics {
                         AudioRouting.OnRoutingChangedListener {
                             if (!released) {
                                 try {
-                                    onOutputSignal(track.routedDevice.outputSignal())
+                                    val device = track.routedDevice
+                                    routeId.set(device?.id)
+                                    onOutputSignal(device.outputSignal())
                                 } catch (_: RuntimeException) {
                                     // A vendor routing getter must not interrupt playback.
                                 }

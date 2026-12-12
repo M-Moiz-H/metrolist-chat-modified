@@ -21,6 +21,12 @@ data class MetrolistChatMessage(
     val senderName: String = "Guest",
     val storagePath: String? = null,
     val mediaType: String? = null,
+    val replyToId: String? = null,
+    val waveform: List<Int> = emptyList(),
+    val reactions: Map<String, Int> = emptyMap(),
+    val ownReaction: String? = null,
+    val isPinned: Boolean = false,
+    val roomHostId: String? = null,
 )
 
 internal class ChatUploadControl {
@@ -184,7 +190,7 @@ class MetrolistChatRepository {
         }.orEmpty()
         val raw = request(
             session,
-            "/rest/v1/lt_messages?select=id,room_id,sender_id,message_type,body,storage_path,media_metadata,created_at,edited_at&room_id=eq.$encodedRoom&order=created_at.desc,id.desc&limit=$limit$cursor",
+            "/rest/v1/lt_messages?select=id,room_id,sender_id,message_type,body,storage_path,media_metadata,created_at,edited_at,reply_to_id,lt_message_reactions(emoji,user_id),lt_pinned_messages(room_id),lt_rooms(host_id)&room_id=eq.$encodedRoom&order=created_at.desc,id.desc&limit=$limit$cursor",
             "GET",
         )
         val rows = JSONArray(raw)
@@ -203,8 +209,21 @@ class MetrolistChatRepository {
                     editedAt = row.optString("edited_at")
                         .takeUnless { it.isBlank() || it.equals("null", ignoreCase = true) },
                     senderName = names[senderId] ?: "Guest",
+                    replyToId = row.optString("reply_to_id")
+                        .takeUnless { it.isBlank() || it.equals("null", ignoreCase = true) },
                     storagePath = row.optString("storage_path").takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) },
                     mediaType = row.optJSONObject("media_metadata")?.optString("mime_type")?.takeIf(String::isNotBlank),
+                    reactions = parseReactionCounts(row),
+                    ownReaction = parseOwnReaction(row, session.userId),
+                    isPinned = (row.optJSONArray("lt_pinned_messages")?.length() ?: 0) > 0,
+                    roomHostId = row.optJSONObject("lt_rooms")?.optString("host_id"),
+                    waveform = row.optJSONObject("media_metadata")
+                        ?.optJSONArray("waveform")
+                        ?.let { samples ->
+                            List(minOf(samples.length(), 64)) { index ->
+                                samples.optInt(index, 0).coerceIn(0, 100)
+                            }
+                        }.orEmpty(),
                 ))
             }
         }.reversed()
@@ -296,6 +315,7 @@ class MetrolistChatRepository {
     fun createSignedMediaUrl(
         session: MetrolistChatAuth.GuestSession,
         storagePath: String,
+        forceRefresh: Boolean = false,
     ): String {
         require(storagePath.isNotBlank() && !storagePath.equals("null", ignoreCase = true)) {
             "Missing attachment storage path."
@@ -305,7 +325,7 @@ class MetrolistChatRepository {
         val now = System.nanoTime()
         synchronized(cacheLock) {
             val cached = signedUrlCache[cacheKey]
-            if (cached != null && cached.expiresAtNanos > now) {
+            if (!forceRefresh && cached != null && cached.expiresAtNanos > now) {
                 return cached.value
             }
             signedUrlCache.remove(cacheKey)
@@ -318,7 +338,7 @@ class MetrolistChatRepository {
             session,
             "/storage/v1/object/sign/lt-room-media/$encodedPath",
             "POST",
-            JSONObject().put("expiresIn", 3600).toString(),
+            JSONObject().put("expiresIn", 600).toString(),
         )
         val signed = JSONObject(response).getString("signedURL")
         val relative = signed.trimStart('/')
@@ -340,7 +360,7 @@ class MetrolistChatRepository {
         }
 
         // Keep a 10-minute safety margin before the server-issued URL expires.
-        val expiresAt = System.nanoTime() + 50L * 60L * 1_000_000_000L
+        val expiresAt = System.nanoTime() + 8L * 60L * 1_000_000_000L
         synchronized(cacheLock) {
             signedUrlCache[cacheKey] = CacheEntry(url, expiresAt)
         }
@@ -357,6 +377,8 @@ class MetrolistChatRepository {
         extension: String,
         onProgress: (Int) -> Unit = {},
         uploadControl: ChatUploadControl? = null,
+        replyToId: String? = null,
+        waveform: List<Int> = emptyList(),
     ) {
         require(messageType in setOf("image", "video", "voice", "gif", "sticker"))
         require(file.isFile && file.length() in 1..(50L * 1024 * 1024)) {
@@ -461,10 +483,22 @@ class MetrolistChatRepository {
             throw e
         }
 
+        val metadata = JSONObject()
+            .put("mime_type", mimeType)
+            .put("size_bytes", size)
+
+        if (messageType == "voice" && waveform.isNotEmpty()) {
+            metadata.put(
+                "waveform",
+                JSONArray(waveform.take(64).map { it.coerceIn(0, 100) }),
+            )
+        }
+
         val row = JSONArray().put(JSONObject()
             .put("room_id", roomId).put("sender_id", session.userId)
             .put("message_type", messageType).put("storage_path", path)
-            .put("media_metadata", JSONObject().put("mime_type", mimeType).put("size_bytes", size)))
+            .put("reply_to_id", replyToId ?: JSONObject.NULL)
+            .put("media_metadata", metadata))
         try {
             request(session, "/rest/v1/lt_messages", "POST", row.toString(), prefer = "return=minimal")
         } catch (error: ChatHttpException) {
@@ -485,6 +519,7 @@ class MetrolistChatRepository {
         roomId: String,
         giphyId: String,
         sticker: Boolean = false,
+        replyToId: String? = null,
     ) {
         require(giphyId.matches(Regex("[A-Za-z0-9]{3,80}"))) { "Invalid GIPHY content ID." }
         val payload = JSONArray().put(
@@ -493,6 +528,7 @@ class MetrolistChatRepository {
                 .put("sender_id", session.userId)
                 .put("message_type", if (sticker) "sticker" else "gif")
                 // Store only the provider ID. GIPHY media URLs/assets are resolved client-side and never persisted.
+                .put("reply_to_id", replyToId ?: JSONObject.NULL)
                 .put("body", "giphy:$giphyId"),
         )
         request(session, "/rest/v1/lt_messages", "POST", payload.toString(), prefer = "return=minimal")
@@ -502,6 +538,7 @@ class MetrolistChatRepository {
         session: MetrolistChatAuth.GuestSession,
         roomId: String,
         body: String,
+        replyToId: String? = null,
     ) {
         require(body.isNotBlank() && body.length <= 5000) { "Messages must contain 1–5000 characters." }
         val payload = JSONArray().put(
@@ -509,6 +546,7 @@ class MetrolistChatRepository {
                 .put("room_id", roomId)
                 .put("sender_id", session.userId)
                 .put("message_type", "text")
+                .put("reply_to_id", replyToId ?: JSONObject.NULL)
                 .put("body", body),
         )
         request(
@@ -555,6 +593,122 @@ class MetrolistChatRepository {
         }
         synchronized(cacheLock) {
             signedUrlCache.clear()
+        }
+    }
+
+    private fun parseReactionCounts(
+        row: JSONObject,
+    ): Map<String, Int> {
+        val reactions = row.optJSONArray("lt_message_reactions")
+            ?: return emptyMap()
+        val counts = linkedMapOf<String, Int>()
+        for (i in 0 until reactions.length()) {
+            val emoji = reactions.optJSONObject(i)
+                ?.optString("emoji").orEmpty()
+            if (emoji.isNotBlank()) {
+                counts[emoji] = (counts[emoji] ?: 0) + 1
+            }
+        }
+        return counts
+    }
+
+    private fun parseOwnReaction(
+        row: JSONObject,
+        userId: String,
+    ): String? {
+        val reactions = row.optJSONArray("lt_message_reactions")
+            ?: return null
+        for (i in 0 until reactions.length()) {
+            val item = reactions.optJSONObject(i) ?: continue
+            if (item.optString("user_id") == userId) {
+                return item.optString("emoji")
+            }
+        }
+        return null
+    }
+
+    fun setReaction(
+        session: MetrolistChatAuth.GuestSession,
+        message: MetrolistChatMessage,
+        emoji: String,
+    ) {
+        require(emoji in setOf("❤️", "😂", "👍", "🔥", "😮", "😢"))
+
+        val filter = "/rest/v1/lt_message_reactions" +
+            "?room_id=eq.${message.roomId}" +
+            "&message_id=eq.${message.id}" +
+            "&user_id=eq.${session.userId}"
+
+        when {
+            message.ownReaction == emoji -> {
+                request(session, filter, "DELETE")
+            }
+            message.ownReaction != null -> {
+                request(
+                    session,
+                    filter,
+                    "PATCH",
+                    JSONObject().put("emoji", emoji).toString(),
+                )
+            }
+            else -> {
+                val body = JSONObject()
+                    .put("room_id", message.roomId)
+                    .put("message_id", message.id)
+                    .put("user_id", session.userId)
+                    .put("emoji", emoji)
+
+                request(
+                    session,
+                    "/rest/v1/lt_message_reactions",
+                    "POST",
+                    body.toString(),
+                    "return=minimal",
+                )
+            }
+        }
+    }
+
+    fun setPinnedMessage(
+        session: MetrolistChatAuth.GuestSession,
+        message: MetrolistChatMessage,
+    ) {
+        require(message.roomHostId == session.userId)
+
+        val filter = "/rest/v1/lt_pinned_messages" +
+            "?room_id=eq.${message.roomId}"
+
+        if (message.isPinned) {
+            request(
+                session,
+                filter + "&message_id=eq.${message.id}",
+                "DELETE",
+            )
+            return
+        }
+
+        val existing = JSONArray(request(session, filter, "GET"))
+
+        if (existing.length() > 0) {
+            request(
+                session,
+                filter,
+                "PATCH",
+                JSONObject()
+                    .put("message_id", message.id)
+                    .toString(),
+            )
+        } else {
+            request(
+                session,
+                "/rest/v1/lt_pinned_messages",
+                "POST",
+                JSONObject()
+                    .put("room_id", message.roomId)
+                    .put("message_id", message.id)
+                    .toString(),
+                "return=minimal",
+            )
         }
     }
 
