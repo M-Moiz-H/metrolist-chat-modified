@@ -7,7 +7,10 @@ import com.metrolist.shared.listentogether.ListenTogetherRoomRole
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
@@ -54,19 +57,61 @@ internal class MetrolistChatRoomLifecycle(
     private val _room = MutableStateFlow<Room?>(null)
     val room = _room.asStateFlow()
 
+    private val reconcileRequests = Channel<Unit>(Channel.CONFLATED)
+
     init {
         scope.launch {
+            combine(
+                manager.isInRoom,
+                manager.roomState,
+                manager.userId,
+                manager.username,
+                manager.role,
+            ) { inRoom, state, userId, username, role ->
+                listOf(inRoom, state?.roomCode, userId, username, role)
+            }.distinctUntilChanged().collect {
+                reconcileRequests.trySend(Unit)
+            }
+        }
+
+        scope.launch {
+            reconcileRequests.trySend(Unit)
+
             while (isActive) {
-                var nextDelay = 1_000L
+                var failed = false
+
                 try {
                     reconcile()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Timber.w(e, "Chat room lifecycle retry")
-                    nextDelay = 5_000L
+                    failed = true
                 }
-                delay(nextDelay)
+
+                val retryDelay = when {
+                    failed -> 5_000L
+                    pendingLeaves.isNotEmpty() -> 10_000L
+                    manager.isInRoom.value -> {
+                        val last = lastHeartbeatAt
+                        if (last == null) {
+                            5_000L
+                        } else {
+                            (30_000L -
+                                (SystemClock.elapsedRealtime() - last))
+                                .coerceAtLeast(1_000L)
+                        }
+                    }
+                    else -> null
+                }
+
+                if (retryDelay == null) {
+                    reconcileRequests.receive()
+                } else {
+                    withTimeoutOrNull(retryDelay) {
+                        reconcileRequests.receive()
+                    }
+                }
             }
         }
     }
