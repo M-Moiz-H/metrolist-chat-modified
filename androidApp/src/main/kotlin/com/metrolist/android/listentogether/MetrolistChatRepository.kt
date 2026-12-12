@@ -330,7 +330,7 @@ class MetrolistChatRepository {
             session,
             "/storage/v1/object/sign/lt-room-media/$encodedPath",
             "POST",
-            JSONObject().put("expiresIn", 3600).toString(),
+            JSONObject().put("expiresIn", 600).toString(),
         )
         val signed = JSONObject(response).getString("signedURL")
         val relative = signed.trimStart('/')
@@ -352,7 +352,7 @@ class MetrolistChatRepository {
         }
 
         // Keep a 10-minute safety margin before the server-issued URL expires.
-        val expiresAt = System.nanoTime() + 50L * 60L * 1_000_000_000L
+        val expiresAt = System.nanoTime() + 8L * 60L * 1_000_000_000L
         synchronized(cacheLock) {
             signedUrlCache[cacheKey] = CacheEntry(url, expiresAt)
         }

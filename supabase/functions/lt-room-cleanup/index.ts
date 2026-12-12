@@ -184,117 +184,140 @@ Deno.serve(async (req: Request) => {
 
     // Process voice eviction before storage cleanup.
     // Storage failures must not starve pending voice evictions.
+    const failedPhases: string[] = [];
     let voiceAttempts = 0;
     let voiceFailures = 0;
-
-    const { data: evictions, error: evictionError } =
-      await admin.rpc("lt_get_voice_eviction_batch");
-
-    if (evictionError) {
-      console.error("Voice eviction queue unavailable");
-      voiceFailures += 1;
-    } else {
-      const deadline = Date.now() + 15000;
-
-      for (const item of evictions ?? []) {
-        if (Date.now() >= deadline) break;
-
-        let removed = false;
-
-        try {
-          removed = await evictVoiceParticipant(
-            item.room_id,
-            item.participant_identity,
-          );
-        } catch {
-          removed = false;
-        }
-
-        voiceAttempts += 1;
-        if (!removed) voiceFailures += 1;
-
-        const { error } = await admin.rpc(
-          "lt_record_voice_eviction_attempt",
-          {
-            p_room_id: item.room_id,
-            p_identity: item.participant_identity,
-            p_success: removed,
-          },
-        );
-
-        if (error) {
-          console.error("Voice eviction acknowledgement failed");
-          voiceFailures += 1;
-        }
-      }
-    }
-
-
-    const { data: recovered, error: recoveryError } = await admin.rpc("lt_recover_orphaned_media");
-    if (recoveryError) throw recoveryError;
-
+    let recovered = 0;
     let completedRooms = 0;
     let removedFiles = 0;
 
-    const { data: rooms, error: roomError } =
-      await admin.rpc("lt_get_cleanup_batch");
-    if (roomError) throw roomError;
+    try {
 
-    for (const room of rooms ?? []) {
-      if (room.storage_path) {
-        if (room.bucket_id !== "lt-room-media") {
-          throw new Error("Unexpected room cleanup bucket");
+      const { data: evictions, error: evictionError } =
+        await admin.rpc("lt_get_voice_eviction_batch");
+
+      if (evictionError) {
+        console.error("Voice eviction queue unavailable");
+        voiceFailures += 1;
+      } else {
+        const deadline = Date.now() + 15000;
+
+        for (const item of evictions ?? []) {
+          if (Date.now() >= deadline) break;
+
+          let removed = false;
+
+          try {
+            removed = await evictVoiceParticipant(
+              item.room_id,
+              item.participant_identity,
+            );
+          } catch {
+            removed = false;
+          }
+
+          voiceAttempts += 1;
+          if (!removed) voiceFailures += 1;
+
+          const { error } = await admin.rpc(
+            "lt_record_voice_eviction_attempt",
+            {
+              p_room_id: item.room_id,
+              p_identity: item.participant_identity,
+              p_success: removed,
+            },
+          );
+
+          if (error) {
+            console.error("Voice eviction acknowledgement failed");
+            voiceFailures += 1;
+          }
         }
-        const { error } = await admin.storage
-          .from(room.bucket_id).remove([room.storage_path]);
+      }
+    } catch {
+      failedPhases.push("voice_eviction");
+      console.error("Cleanup phase failed: voice_eviction");
+    }
+
+    try {
+      const { data: recoveredCount, error: recoveryError } = await admin.rpc("lt_recover_orphaned_media");
+      if (recoveryError) throw recoveryError;
+      recovered = Number(recoveredCount ?? 0);
+    } catch {
+      failedPhases.push("orphan_recovery");
+      console.error("Cleanup phase failed: orphan_recovery");
+    }
+
+    try {
+      const { data: rooms, error: roomError } =
+        await admin.rpc("lt_get_cleanup_batch");
+      if (roomError) throw roomError;
+
+      for (const room of rooms ?? []) {
+        if (room.storage_path) {
+          if (room.bucket_id !== "lt-room-media") {
+            throw new Error("Unexpected room cleanup bucket");
+          }
+          const { error } = await admin.storage
+            .from(room.bucket_id).remove([room.storage_path]);
+          if (error) throw error;
+          removedFiles += 1;
+        }
+
+        const { error } = await admin.rpc("lt_complete_room_cleanup", {
+          p_room_id: room.room_id,
+        });
         if (error) throw error;
-        removedFiles += 1;
+        completedRooms += 1;
       }
-
-      const { error } = await admin.rpc("lt_complete_room_cleanup", {
-        p_room_id: room.room_id,
-      });
-      if (error) throw error;
-      completedRooms += 1;
+    } catch {
+      failedPhases.push("room_cleanup");
+      console.error("Cleanup phase failed: room_cleanup");
     }
 
-    const { data: media, error: mediaError } =
-      await admin.rpc("lt_get_media_cleanup_batch");
-    if (mediaError) throw mediaError;
+    try {
+      const { data: media, error: mediaError } =
+        await admin.rpc("lt_get_media_cleanup_batch");
+      if (mediaError) throw mediaError;
 
-    const groups = new Map<string, { ids: string[]; paths: string[] }>();
-    for (const item of media ?? []) {
-      if (item.bucket_id !== "lt-room-media") {
-        throw new Error("Unexpected media cleanup bucket");
+      const groups = new Map<string, { ids: string[]; paths: string[] }>();
+      for (const item of media ?? []) {
+        if (item.bucket_id !== "lt-room-media") {
+          throw new Error("Unexpected media cleanup bucket");
+        }
+        const group = groups.get(item.bucket_id) ?? { ids: [], paths: [] };
+        group.ids.push(String(item.id));
+        group.paths.push(String(item.storage_path));
+        groups.set(item.bucket_id, group);
       }
-      const group = groups.get(item.bucket_id) ?? { ids: [], paths: [] };
-      group.ids.push(String(item.id));
-      group.paths.push(String(item.storage_path));
-      groups.set(item.bucket_id, group);
-    }
 
-    for (const [bucket, group] of groups) {
-      const { error } = await admin.storage.from(bucket).remove(group.paths);
-      if (error) throw error;
-      removedFiles += group.paths.length;
+      for (const [bucket, group] of groups) {
+        const { error } = await admin.storage.from(bucket).remove(group.paths);
+        if (error) throw error;
+        removedFiles += group.paths.length;
 
-      for (const id of group.ids) {
-        const { error: completeError } = await admin.rpc(
-          "lt_complete_media_cleanup", { p_id: id },
-        );
-        if (completeError) throw completeError;
+        for (const id of group.ids) {
+          const { error: completeError } = await admin.rpc(
+            "lt_complete_media_cleanup", { p_id: id },
+          );
+          if (completeError) throw completeError;
+        }
       }
+    } catch {
+      failedPhases.push("media_cleanup");
+      console.error("Cleanup phase failed: media_cleanup");
     }
 
     return new Response(JSON.stringify({
-      success: true,
+      success: failedPhases.length === 0 && voiceFailures === 0,
+      failed_phases: failedPhases,
       recovered_orphans: recovered,
       completed_rooms: completedRooms,
       removed_files: removedFiles,
       voice_eviction_attempts: voiceAttempts,
       voice_eviction_failures: voiceFailures,
     }), {
-      status: 200,
+      status: failedPhases.length === 0 && voiceFailures === 0 ? 200 : 503,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (error) {
